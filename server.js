@@ -212,7 +212,7 @@ export async function createDesktopServer({
       authenticated: Boolean(me && client.token),
       online,
       savedEmail,
-      version: CLIENT_VERSION,
+      version: '1.2.1',
       platform: process.platform,
       cwd,
       homeDir: os.homedir(),

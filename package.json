@@ -1,6 +1,6 @@
 {
   "name": "gatita-studio-desktop",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Gatita Studio Desktop — lightweight cross-platform native desktop app for Windows, macOS, and Linux.",
   "type": "module",
   "private": true,

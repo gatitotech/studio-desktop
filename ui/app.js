@@ -1893,26 +1893,45 @@ function bindEvents() {
 
 function initWindowControls() {
   const tauriWin = window.__TAURI__?.window?.getCurrentWindow?.();
-  if (!tauriWin) return;
+  const invoke = window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke;
+  if (!tauriWin && !invoke) return;
+
   const controls = $('windowControls');
   if (controls) controls.classList.remove('hidden');
 
-  $('winMinBtn')?.addEventListener('click', () => tauriWin.minimize());
-  $('winMaxBtn')?.addEventListener('click', () => tauriWin.toggleMaximize());
-  $('winCloseBtn')?.addEventListener('click', () => tauriWin.close());
+  const doDrag = () => {
+    if (invoke) {
+      invoke('drag_window').catch(() => tauriWin?.startDragging?.().catch(() => {}));
+    } else {
+      tauriWin?.startDragging?.().catch(() => {});
+    }
+  };
+  const doMin = () => {
+    if (invoke) invoke('minimize_window').catch(() => tauriWin?.minimize?.());
+    else tauriWin?.minimize?.();
+  };
+  const doMax = () => {
+    if (invoke) invoke('toggle_maximize_window').catch(() => tauriWin?.toggleMaximize?.());
+    else tauriWin?.toggleMaximize?.();
+  };
+  const doClose = () => {
+    if (invoke) invoke('close_window').catch(() => tauriWin?.close?.());
+    else tauriWin?.close?.();
+  };
 
-  const header = $('topHeader');
-  if (header) {
-    // Explicit startDragging on mousedown ensures smooth dragging on Linux WebKitGTK,
-    // Windows WebView2, and macOS WKWebView even over flex containers.
-    header.addEventListener('mousedown', (e) => {
+  $('winMinBtn')?.addEventListener('click', doMin);
+  $('winMaxBtn')?.addEventListener('click', doMax);
+  $('winCloseBtn')?.addEventListener('click', doClose);
+
+  // Make both the topbar and the sidebar brand header draggable on Linux, macOS, and Windows.
+  for (const el of [$('topHeader'), document.querySelector('.brand-row')]) {
+    if (!el) continue;
+    el.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
       if (e.target.closest('button, input, a, .chat-tab, .pill')) return;
-      if (e.detail === 2) {
-        tauriWin.toggleMaximize();
-      } else {
-        tauriWin.startDragging();
-      }
+      e.preventDefault();
+      if (e.detail === 2) doMax();
+      else doDrag();
     });
   }
 }
