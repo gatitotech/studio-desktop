@@ -183,6 +183,30 @@ async function copyText(text) {
   }
 }
 
+async function readClipboardText() {
+  try {
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      return await navigator.clipboard.readText();
+    }
+  } catch {
+    // Fall back to native OS clipboard bridge.
+  }
+  try {
+    const res = await api('/api/clipboard/read');
+    return String(res.text ?? '');
+  } catch {
+    return '';
+  }
+}
+
+async function openExternalUrl(url) {
+  try {
+    await api('/api/open-url', { method: 'POST', body: { url } });
+  } catch (err) {
+    showToast(err.message || 'Could not open link.', 'danger');
+  }
+}
+
 // 4-token syntax highlighter matching DESIGN.md (keyword, string, comment, number)
 const KW_RE = /\b(const|let|var|function|return|if|else|for|while|switch|case|break|continue|class|extends|new|import|export|from|default|async|await|try|catch|finally|throw|typeof|instanceof|in|of|def|elif|pass|with|as|lambda|yield|pub|fn|struct|enum|impl|match|use|mod|trait|true|false|null|undefined|None|True|False)\b/g;
 
@@ -637,37 +661,11 @@ function renderTranscript({ scrollToBottom = false } = {}) {
     turn = null;
 
     if (includeLiveStream) {
-      const toolsHtml = state.stream.tools.map((t) => {
-        const cls = t.status === 'done' ? 'ok' : t.status === 'error' ? 'err' : 'running';
-        const icon = t.status === 'done' ? '✓' : t.status === 'error' ? '✗' : '◐';
-        const iconCls = t.status === 'done' ? 'tool-status-ok' : t.status === 'error' ? 'tool-status-err' : 'tool-status-run';
-        return `<div class="tool-card ${cls}">
-          <div class="tool-head" data-toggle-next="1">
-            <div class="tool-left">
-              <span class="${iconCls}">${icon}</span>
-              <span class="tool-name">${escapeHtml(t.name)}</span>
-              <span class="tool-summary">${escapeHtml(t.summary || '')}</span>
-            </div>
-            <span class="tool-meta">${t.elapsedMs ? formatDuration(t.elapsedMs) : 'running'}</span>
-          </div>
-          ${t.output ? `<div class="tool-output hidden">${escapeHtml(t.output)}</div>` : ''}
-        </div>`;
-      }).join('');
-
-      if (state.stream.reasoning) {
-        chunks.push(`<div class="thinking-box">
-          <button class="thinking-toggle" data-toggle-next="1">
-            <span class="thinking-shimmer"><span class="dot-loader"><i></i><i></i><i></i></span> Thinking</span>
-            <span>▾</span>
-          </button>
-          <div class="thinking-content ${state.config.showReasoning ? '' : 'hidden'}">${escapeHtml(state.stream.reasoning)}</div>
-        </div>`);
-      } else if (!state.stream.text && !state.stream.tools.length && !chunks.length) {
-        chunks.push(`<div class="thinking-box"><div class="thinking-toggle"><span class="thinking-shimmer"><span class="dot-loader"><i></i><i></i><i></i></span> Gatita is thinking</span></div></div>`);
-      }
-
-      if (toolsHtml) chunks.push(toolsHtml);
-      chunks.push(`<div class="msg-body">${renderMarkdown(state.stream.text)}<span class="stream-cursor"></span></div>`);
+      const toolsHtml = buildLiveToolsHtml();
+      const thinkingHtml = buildLiveThinkingHtml(Boolean(chunks.length));
+      chunks.push(`<div id="liveStreamThinking">${thinkingHtml}</div>`);
+      chunks.push(`<div id="liveStreamTools">${toolsHtml}</div>`);
+      chunks.push(`<div class="msg-body" id="liveStreamBody" style="white-space:pre-wrap;">${escapeHtml(state.stream.text)}<span class="stream-cursor" id="liveStreamCursor"></span></div>`);
     }
 
     if (!chunks.length) return;
@@ -765,6 +763,94 @@ function renderTranscript({ scrollToBottom = false } = {}) {
   }
 }
 
+function buildLiveToolsHtml() {
+  return state.stream.tools.map((t) => {
+    const cls = t.status === 'done' ? 'ok' : t.status === 'error' ? 'err' : 'running';
+    const icon = t.status === 'done' ? '✓' : t.status === 'error' ? '✗' : '◐';
+    const iconCls = t.status === 'done' ? 'tool-status-ok' : t.status === 'error' ? 'tool-status-err' : 'tool-status-run';
+    return `<div class="tool-card ${cls}">
+      <div class="tool-head" data-toggle-next="1">
+        <div class="tool-left">
+          <span class="${iconCls}">${icon}</span>
+          <span class="tool-name">${escapeHtml(t.name)}</span>
+          <span class="tool-summary">${escapeHtml(t.summary || '')}</span>
+        </div>
+        <span class="tool-meta">${t.elapsedMs ? formatDuration(t.elapsedMs) : 'running'}</span>
+      </div>
+      ${t.output ? `<div class="tool-output hidden">${escapeHtml(t.output)}</div>` : ''}
+    </div>`;
+  }).join('');
+}
+
+function buildLiveThinkingHtml(hasPriorChunks = false) {
+  if (state.stream.reasoning) {
+    return `<div class="thinking-box">
+      <button class="thinking-toggle" data-toggle-next="1">
+        <span class="thinking-shimmer"><span class="dot-loader"><i></i><i></i><i></i></span> Thinking</span>
+        <span>▾</span>
+      </button>
+      <div class="thinking-content ${state.config.showReasoning ? '' : 'hidden'}">${escapeHtml(state.stream.reasoning)}</div>
+    </div>`;
+  }
+  if (!state.stream.text && !state.stream.tools.length && !hasPriorChunks) {
+    return `<div class="thinking-box"><div class="thinking-toggle"><span class="thinking-shimmer"><span class="dot-loader"><i></i><i></i><i></i></span> Gatita is thinking</span></div></div>`;
+  }
+  return '';
+}
+
+function appendStreamDelta(delta) {
+  const el = $('transcript');
+  const body = $('liveStreamBody');
+  const cursor = $('liveStreamCursor');
+  if (!body || !cursor) {
+    renderTranscript();
+    return;
+  }
+  const wasNearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
+  // Clear the "Gatita is thinking" placeholder once real text starts arriving
+  const thinkingSlot = $('liveStreamThinking');
+  if (thinkingSlot && !state.stream.reasoning && thinkingSlot.innerHTML) {
+    thinkingSlot.innerHTML = '';
+  }
+  // Split incoming delta into word/whitespace tokens so each word rises & unblurs in place
+  const tokens = String(delta).match(/\S+|\s+/g) || [String(delta)];
+  const frag = document.createDocumentFragment();
+  for (const tok of tokens) {
+    if (/^\s+$/.test(tok)) {
+      frag.appendChild(document.createTextNode(tok));
+    } else {
+      const span = document.createElement('span');
+      span.className = 'word-reveal';
+      span.textContent = tok;
+      frag.appendChild(span);
+    }
+  }
+  body.insertBefore(frag, cursor);
+  if (wasNearBottom) el.scrollTop = el.scrollHeight;
+}
+
+function updateLiveThinking() {
+  const slot = $('liveStreamThinking');
+  if (!slot) {
+    renderTranscript();
+    return;
+  }
+  slot.innerHTML = buildLiveThinkingHtml(false);
+}
+
+function updateLiveTools() {
+  const slot = $('liveStreamTools');
+  if (!slot) {
+    renderTranscript();
+    return;
+  }
+  slot.innerHTML = buildLiveToolsHtml();
+  const thinkingSlot = $('liveStreamThinking');
+  if (thinkingSlot && !state.stream.reasoning && thinkingSlot.innerHTML) {
+    thinkingSlot.innerHTML = '';
+  }
+}
+
 function renderAll(opts = {}) {
   applyThemeAndMotion();
   renderHeader();
@@ -797,6 +883,93 @@ function closeModal() {
   }
   $('modalBackdrop').classList.add('hidden');
   $('composerInput').focus();
+}
+
+function openConfirmModal({ title, message, confirmLabel = 'Confirm', danger = false, onConfirm }) {
+  openModal({
+    title,
+    subtitle: '',
+    bodyHtml: `
+      <div class="setting-detail" style="font-size:13.5px;color:var(--text);padding:4px 2px 10px;">${escapeHtml(message)}</div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn" id="confirmCancelBtn">Cancel</button>
+        <button class="btn ${danger ? 'btn-danger' : 'btn-primary'}" id="confirmOkBtn">${escapeHtml(confirmLabel)}</button>
+      </div>
+    `,
+    footer: 'Enter confirm · Esc cancel',
+    onBind: (body, signal) => {
+      $('confirmCancelBtn')?.addEventListener('click', closeModal, { signal });
+      $('confirmOkBtn')?.addEventListener('click', async () => {
+        closeModal();
+        await onConfirm?.();
+      }, { signal });
+      document.addEventListener('keydown', async (e) => {
+        if (e.key === 'Enter' && !$('modalBackdrop').classList.contains('hidden')) {
+          e.preventDefault();
+          closeModal();
+          await onConfirm?.();
+        }
+      }, { signal });
+    },
+  });
+}
+
+function openPromptModal({ title, subtitle = '', placeholder = '', initialValue = '', confirmLabel = 'Save', onSubmit }) {
+  openModal({
+    title,
+    subtitle,
+    bodyHtml: `
+      <input class="field-input" id="promptModalInput" value="${escapeHtml(initialValue)}" placeholder="${escapeHtml(placeholder)}" autocomplete="off" />
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
+        <button class="btn" id="promptCancelBtn">Cancel</button>
+        <button class="btn btn-primary" id="promptSaveBtn">${escapeHtml(confirmLabel)}</button>
+      </div>
+    `,
+    footer: 'Enter save · Esc cancel',
+    onBind: (body, signal) => {
+      const inp = $('promptModalInput');
+      const submit = async () => {
+        const val = inp.value.trim();
+        if (!val) return;
+        closeModal();
+        await onSubmit?.(val);
+      };
+      $('promptCancelBtn')?.addEventListener('click', closeModal, { signal });
+      $('promptSaveBtn')?.addEventListener('click', submit, { signal });
+      inp?.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); }, { signal });
+      setTimeout(() => { inp?.focus(); inp?.select(); }, 20);
+    },
+  });
+}
+
+// Custom Right-Click Context Menu
+function closeContextMenu() {
+  const menu = $('contextMenu');
+  if (menu) {
+    menu.classList.add('hidden');
+    menu.innerHTML = '';
+  }
+}
+
+function openContextMenu(x, y, items) {
+  const menu = $('contextMenu');
+  if (!menu || !items.length) return;
+  menu.innerHTML = items.map((item, idx) => {
+    if (item.sep) return '<div class="ctx-sep"></div>';
+    return `<button class="ctx-item ${item.danger ? 'danger' : ''}" data-ctx-idx="${idx}">
+      <span class="ctx-item-left"><span class="ctx-ico">${item.ico || ''}</span><span>${escapeHtml(item.label)}</span></span>
+      ${item.hint ? `<span class="kbd" style="height:18px;font-size:10px;">${escapeHtml(item.hint)}</span>` : ''}
+    </button>`;
+  }).join('');
+  menu._items = items;
+  menu.classList.remove('hidden');
+
+  // Keep menu fully inside the window bounds
+  const rect = menu.getBoundingClientRect();
+  const left = Math.min(x, window.innerWidth - rect.width - 8);
+  const top = Math.min(y, window.innerHeight - rect.height - 8);
+  menu.style.left = `${Math.max(8, left)}px`;
+  menu.style.top = `${Math.max(8, top)}px`;
 }
 
 const THEME_SWATCHES = {
@@ -1352,12 +1525,73 @@ async function closeTab(id) {
 
 async function deleteChat(id) {
   const chat = state.chats.find((c) => c.id === id);
-  if (!window.confirm(`Delete "${chat?.title || 'this chat'}" permanently?`)) return;
-  state.openTabIds = state.openTabIds.filter((tid) => tid !== id);
-  saveOpenTabs();
-  const data = await api(`/api/chats/${encodeURIComponent(id)}`, { method: 'DELETE' });
-  applyBootstrap(data);
-  showToast('Chat deleted.', 'warning');
+  openConfirmModal({
+    title: 'Delete chat',
+    message: `Delete "${chat?.title || 'this chat'}" permanently? This cannot be undone.`,
+    confirmLabel: 'Delete',
+    danger: true,
+    onConfirm: async () => {
+      state.openTabIds = state.openTabIds.filter((tid) => tid !== id);
+      saveOpenTabs();
+      const data = await api(`/api/chats/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      applyBootstrap(data);
+      showToast('Chat deleted.', 'warning');
+    },
+  });
+}
+
+function renameChatPrompt(id) {
+  const chat = state.chats.find((c) => c.id === id);
+  if (!chat) return;
+  openPromptModal({
+    title: 'Rename chat',
+    placeholder: 'Chat title…',
+    initialValue: chat.title || '',
+    confirmLabel: 'Rename',
+    onSubmit: async (title) => {
+      const res = await api(`/api/chats/${encodeURIComponent(id)}`, { method: 'PATCH', body: { title } });
+      state.chats = res.chats || state.chats;
+      renderTabs();
+      renderSidebar();
+      showToast('Chat renamed.');
+    },
+  });
+}
+
+function renameFolderPrompt(id) {
+  const folder = state.folders.find((f) => f.id === id);
+  if (!folder) return;
+  openPromptModal({
+    title: 'Rename folder',
+    placeholder: 'Folder name…',
+    initialValue: folder.name || '',
+    confirmLabel: 'Rename',
+    onSubmit: async (name) => {
+      const res = await api(`/api/folders/${encodeURIComponent(id)}`, { method: 'PATCH', body: { name } });
+      state.folders = res.folders || state.folders;
+      renderSidebar();
+      showToast('Folder renamed.');
+    },
+  });
+}
+
+function deleteFolderPrompt(id) {
+  const folder = state.folders.find((f) => f.id === id);
+  if (!folder) return;
+  openConfirmModal({
+    title: 'Delete folder',
+    message: `Delete folder "${folder.name}"? Chats inside will remain in All chats.`,
+    confirmLabel: 'Delete',
+    danger: true,
+    onConfirm: async () => {
+      const res = await api(`/api/folders/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      state.folders = res.folders || [];
+      state.chats = res.chats || state.chats;
+      if (state.activeFolderFilter === id) state.activeFolderFilter = null;
+      renderSidebar();
+      showToast('Folder deleted.', 'warning');
+    },
+  });
 }
 
 async function compactChat() {
@@ -1616,12 +1850,16 @@ function connectEvents() {
   });
 
   on('text_delta', (ev) => {
-    state.stream.text += String(ev.delta || '');
-    renderTranscript();
+    const delta = String(ev.delta || '');
+    if (!delta) return;
+    state.stream.text += delta;
+    appendStreamDelta(delta);
   });
   on('reasoning_delta', (ev) => {
-    state.stream.reasoning += String(ev.delta || '');
-    renderTranscript();
+    const delta = String(ev.delta || '');
+    if (!delta) return;
+    state.stream.reasoning += delta;
+    updateLiveThinking();
   });
   on('tool_start', (ev) => {
     state.stream.tools.push({
@@ -1631,7 +1869,7 @@ function connectEvents() {
       status: 'running',
       startedAt: Date.now(),
     });
-    renderTranscript();
+    updateLiveTools();
   });
   const handleToolFinished = (ev) => {
     const callId = ev.call?.id || ev.id;
@@ -1643,7 +1881,7 @@ function connectEvents() {
       tool.elapsedMs = ev.durationMs || (Date.now() - (tool.startedAt || Date.now()));
       tool.output = typeof ev.result === 'string' ? ev.result : (ev.result?.output || ev.output || '');
     }
-    renderTranscript();
+    updateLiveTools();
   };
   on('tool_result', handleToolFinished);
   on('tool_end', handleToolFinished);
@@ -1690,7 +1928,7 @@ function connectEvents() {
 function bindEvents() {
   $('sidebarToggle').addEventListener('click', () => $('sidebar').classList.toggle('collapsed'));
   $('cwdBtn').addEventListener('click', openWorkspaceModal);
-  $('planBtn').addEventListener('click', () => window.open('https://gatita.tech/api#plan', '_blank', 'noopener'));
+  $('planBtn').addEventListener('click', () => openExternalUrl('https://gatita.tech/api#plan'));
   $('usageBtn').addEventListener('click', openUsageModal);
   $('modelBtn').addEventListener('click', openModelsModal);
   $('settingsBtn').addEventListener('click', openSettingsModal);
@@ -1716,12 +1954,18 @@ function bindEvents() {
     e.target.value = '';
   });
 
-  $('newFolderBtn').addEventListener('click', async () => {
-    const name = window.prompt('New folder name:');
-    if (!name || !name.trim()) return;
-    const res = await api('/api/folders', { method: 'POST', body: { name: name.trim() } });
-    state.folders = res.folders;
-    renderSidebar();
+  $('newFolderBtn').addEventListener('click', () => {
+    openPromptModal({
+      title: 'New folder',
+      placeholder: 'Folder name…',
+      confirmLabel: 'Create',
+      onSubmit: async (name) => {
+        const res = await api('/api/folders', { method: 'POST', body: { name } });
+        state.folders = res.folders;
+        renderSidebar();
+        showToast(`Created folder "${name}".`);
+      },
+    });
   });
 
   $('chatSearchInput').addEventListener('input', (e) => {
@@ -1759,6 +2003,12 @@ function bindEvents() {
   });
 
   $('transcript').addEventListener('click', (e) => {
+    const link = e.target.closest('a[href]');
+    if (link && /^https?:\/\//i.test(link.getAttribute('href') || '')) {
+      e.preventDefault();
+      openExternalUrl(link.getAttribute('href'));
+      return;
+    }
     const signIn = e.target.closest('#welcomeSignInBtn');
     if (signIn) { openLoginModal(); return; }
 
@@ -1869,10 +2119,154 @@ function bindEvents() {
     if (e.target === $('modalBackdrop')) closeModal();
   });
 
-  // Global keyboard shortcuts
+  // Custom Right-Click Context Menu (completely replaces browser menu)
+  $('contextMenu')?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-ctx-idx]');
+    if (!btn) return;
+    const item = $('contextMenu')._items?.[Number(btn.dataset.ctxIdx)];
+    closeContextMenu();
+    if (item?.run) await item.run();
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#contextMenu')) closeContextMenu();
+  });
+  window.addEventListener('blur', closeContextMenu);
+  $('transcript')?.addEventListener('scroll', closeContextMenu, { passive: true });
+
+  document.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    const target = e.target;
+
+    // 1. Right-click on a chat item (sidebar or tab)
+    const chatEl = target.closest('[data-chat-id]');
+    if (chatEl) {
+      const id = chatEl.dataset.chatId;
+      const isTab = Boolean(chatEl.classList.contains('chat-tab'));
+      const items = [
+        { ico: '▸', label: 'Open chat', run: () => switchChat(id) },
+        { ico: '✎', label: 'Rename…', run: () => renameChatPrompt(id) },
+        {
+          ico: '⌫',
+          label: 'Clear messages',
+          run: () => openConfirmModal({
+            title: 'Clear chat history',
+            message: 'Remove all messages from this chat?',
+            confirmLabel: 'Clear',
+            danger: true,
+            onConfirm: async () => {
+              const data = await api(`/api/chats/${encodeURIComponent(id)}/clear`, { method: 'POST' });
+              applyBootstrap(data);
+              showToast('Chat cleared.');
+            },
+          }),
+        },
+      ];
+      if (isTab) items.push({ ico: '×', label: 'Close tab', run: () => closeTab(id) });
+      items.push({ sep: true }, { ico: '🗑', label: 'Delete chat', danger: true, run: () => deleteChat(id) });
+      openContextMenu(e.clientX, e.clientY, items);
+      return;
+    }
+
+    // 2. Right-click on a folder
+    const folderEl = target.closest('[data-folder-id]');
+    if (folderEl && folderEl.dataset.folderId) {
+      const id = folderEl.dataset.folderId;
+      openContextMenu(e.clientX, e.clientY, [
+        { ico: '✎', label: 'Rename folder…', run: () => renameFolderPrompt(id) },
+        { sep: true },
+        { ico: '🗑', label: 'Delete folder', danger: true, run: () => deleteFolderPrompt(id) },
+      ]);
+      return;
+    }
+
+    // 3. Right-click inside an input / textarea
+    const inputEl = target.closest('input, textarea');
+    if (inputEl) {
+      const hasSel = inputEl.selectionStart !== inputEl.selectionEnd;
+      const selected = hasSel ? inputEl.value.slice(inputEl.selectionStart, inputEl.selectionEnd) : '';
+      openContextMenu(e.clientX, e.clientY, [
+        ...(hasSel ? [
+          {
+            ico: '✂',
+            label: 'Cut',
+            hint: 'Ctrl X',
+            run: async () => {
+              await copyText(selected);
+              const start = inputEl.selectionStart;
+              inputEl.value = inputEl.value.slice(0, start) + inputEl.value.slice(inputEl.selectionEnd);
+              inputEl.setSelectionRange(start, start);
+              inputEl.dispatchEvent(new Event('input'));
+              inputEl.focus();
+            },
+          },
+          { ico: '⎘', label: 'Copy', hint: 'Ctrl C', run: () => copyText(selected) },
+        ] : []),
+        {
+          ico: '📋',
+          label: 'Paste',
+          hint: 'Ctrl V',
+          run: async () => {
+            const clip = await readClipboardText();
+            if (!clip) return;
+            const start = inputEl.selectionStart ?? inputEl.value.length;
+            const end = inputEl.selectionEnd ?? inputEl.value.length;
+            inputEl.value = inputEl.value.slice(0, start) + clip + inputEl.value.slice(end);
+            inputEl.setSelectionRange(start + clip.length, start + clip.length);
+            inputEl.dispatchEvent(new Event('input'));
+            inputEl.focus();
+          },
+        },
+        { sep: true },
+        { ico: '▤', label: 'Select all', hint: 'Ctrl A', run: () => { inputEl.focus(); inputEl.select(); } },
+      ]);
+      return;
+    }
+
+    // 4. Right-click on selected text or inside a message
+    const sel = String(window.getSelection?.()?.toString() || '').trim();
+    const msgEl = target.closest('.msg');
+    if (sel || msgEl) {
+      const items = [];
+      if (sel) items.push({ ico: '⎘', label: 'Copy selection', hint: 'Ctrl C', run: () => copyText(sel) });
+      if (msgEl) {
+        const text = msgEl.querySelector('.msg-body')?.innerText?.trim() || '';
+        if (text) items.push({ ico: '⎘', label: 'Copy message', run: () => copyText(text) });
+      }
+      if (items.length) {
+        openContextMenu(e.clientX, e.clientY, items);
+        return;
+      }
+    }
+
+    // 5. General workspace menu
+    openContextMenu(e.clientX, e.clientY, [
+      { ico: '+', label: 'New chat', hint: 'Ctrl N', run: () => createNewChat() },
+      { ico: '⌘', label: 'Quick actions', hint: 'Ctrl P', run: () => openPaletteModal() },
+      { ico: '⚙', label: 'Settings', hint: 'Ctrl ,', run: () => openSettingsModal() },
+      { sep: true },
+      { ico: '☰', label: 'Toggle sidebar', hint: 'Ctrl B', run: () => $('sidebar').classList.toggle('collapsed') },
+    ]);
+  });
+
+  // Global keyboard shortcuts (and suppress browser-only shortcuts like F5 / Ctrl+R / F12 / Ctrl+U)
   document.addEventListener('keydown', (e) => {
     const mod = e.ctrlKey || e.metaKey;
+    const lower = e.key.toLowerCase();
+
+    // Suppress browser giveaways (reload, view source, save page, devtools, browser history back/fwd)
+    if (
+      e.key === 'F5'
+      || e.key === 'F12'
+      || (mod && ['r', 'u', 's', 'g'].includes(lower))
+      || (mod && e.shiftKey && ['i', 'j', 'c', 'r'].includes(lower))
+      || (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'))
+    ) {
+      e.preventDefault();
+      return;
+    }
+
     if (e.key === 'Escape') {
+      closeContextMenu();
       if (!$('modalBackdrop').classList.contains('hidden')) {
         closeModal();
       } else if (state.suggestItems.length) {
@@ -1882,11 +2276,11 @@ function bindEvents() {
       }
       return;
     }
-    if (mod && e.key.toLowerCase() === 'p') { e.preventDefault(); openPaletteModal(); return; }
-    if (mod && e.key.toLowerCase() === 'n') { e.preventDefault(); createNewChat(); return; }
-    if (mod && e.key.toLowerCase() === 'b') { e.preventDefault(); $('sidebar').classList.toggle('collapsed'); return; }
+    if (mod && lower === 'p') { e.preventDefault(); openPaletteModal(); return; }
+    if (mod && lower === 'n') { e.preventDefault(); createNewChat(); return; }
+    if (mod && lower === 'b') { e.preventDefault(); $('sidebar').classList.toggle('collapsed'); return; }
     if (mod && e.key === ',') { e.preventDefault(); openSettingsModal(); return; }
-    if (mod && e.key.toLowerCase() === 'm') { e.preventDefault(); openModelsModal(); return; }
+    if (mod && lower === 'm') { e.preventDefault(); openModelsModal(); return; }
     if (e.shiftKey && e.key === 'Tab') { e.preventDefault(); togglePlanMode(); }
   });
 }
