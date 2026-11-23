@@ -208,13 +208,33 @@ html, body {
   height: 100%;
   width: 100%;
   overflow: hidden;
+  overscroll-behavior: none;
   background: var(--bg);
   color: var(--text);
   font-family: var(--font-sans);
   font-size: 14.5px;
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
   transition: background-color 240ms var(--ease-out), color 240ms var(--ease-out);
+}
+
+img, a {
+  -webkit-user-drag: none;
+}
+
+button svg, button span {
+  pointer-events: none;
+}
+
+.tab-close {
+  pointer-events: auto !important;
+}
+
+.msg-body, .code-block pre, .tool-output, .thinking-content, .approval-detail, input, textarea {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .hidden { display: none !important; }
@@ -1069,7 +1089,31 @@ body.no-motion *::after {
   max-width: 780px;
   width: 100%;
   margin: 0 auto;
-  animation: message-in 360ms var(--ease-out);
+}
+
+.msg.msg-new {
+  animation: message-in 320ms var(--ease-out);
+}
+
+/* Signature gatita.tech word-by-word rise & unblur streaming animation */
+.word-reveal {
+  display: inline-block;
+  white-space: pre-wrap;
+  animation: word-reveal 420ms var(--ease-out) both;
+  will-change: transform, opacity, filter;
+}
+
+@keyframes word-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+    filter: blur(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+    filter: blur(0);
+  }
 }
 
 .msg-user {
@@ -2138,6 +2182,80 @@ body.no-motion *::after {
   background: var(--accent);
   border-radius: var(--r-pill);
   transition: width 360ms var(--ease-out);
+}
+
+/* Custom Right-Click Context Menu */
+.context-menu {
+  position: fixed;
+  min-width: 196px;
+  max-width: 260px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  padding: 5px;
+  box-shadow: var(--shadow-lg);
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: ctx-pop 140ms var(--ease-out);
+}
+
+.ctx-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border: none;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 450;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.ctx-item:hover {
+  background: var(--surface-3);
+  color: var(--text-strong);
+}
+
+.ctx-item.danger {
+  color: var(--danger);
+}
+
+.ctx-item.danger:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.ctx-item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.ctx-ico {
+  width: 15px;
+  text-align: center;
+  opacity: 0.75;
+  font-size: 12px;
+}
+
+.ctx-sep {
+  height: 1px;
+  background: var(--line-soft);
+  margin: 4px 6px;
+}
+
+@keyframes ctx-pop {
+  from { opacity: 0; transform: scale(0.96) translateY(-3px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
 }
 
 /* Toasts */

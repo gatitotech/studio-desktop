@@ -24,7 +24,7 @@ import { createMcpManager, loadMcpConfig } from '../src/mcp/index.js';
 import { createComputerController } from '../src/computer/index.js';
 import { createTaskManager } from '../src/cli/tasks.js';
 import { writeClipboard, readClipboard } from '../src/cli/clipboard.js';
-import { openUrl } from '../src/cli/openUrl.js';
+import { openExternalUrl } from '../src/cli/openUrl.js';
 import { PALETTES, THEME_NAMES, THEME_LABELS, GLYPHS } from '../src/cli/theme.js';
 import { CLIENT_VERSION } from '../src/shared/protocol.js';
 import { randomId } from '../src/shared/util.js';
@@ -550,7 +550,7 @@ export async function createDesktopServer({
         if (!/^https?:\/\//i.test(target)) {
           return sendJson(res, 400, { error: 'Only http(s) URLs are allowed.' });
         }
-        await openUrl(target);
+        await openExternalUrl(target);
         sendJson(res, 200, { ok: true });
         return;
       }

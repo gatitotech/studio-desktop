@@ -6,7 +6,7 @@
 import fs11 from "node:fs";
 import os6 from "node:os";
 import path13 from "node:path";
-import { spawn as spawn5 } from "node:child_process";
+import { spawn as spawn6 } from "node:child_process";
 
 // desktop/server.js
 import http from "node:http";
@@ -4983,6 +4983,67 @@ async function readClipboard(options = {}) {
   throw lastError || new Error("No clipboard command is available.");
 }
 
+// src/cli/openUrl.js
+import { spawn as spawn5 } from "node:child_process";
+function psSingleQuote(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+function isSafeHttpUrl(url) {
+  try {
+    const parsed = new URL(String(url || "").trim());
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+function openExternalUrl(url) {
+  return new Promise((resolve, reject) => {
+    const target = String(url || "").trim();
+    if (!isSafeHttpUrl(target)) {
+      reject(new Error("Invalid URL."));
+      return;
+    }
+    let command;
+    let args;
+    if (process.platform === "win32") {
+      command = "powershell.exe";
+      args = ["-NoProfile", "-NonInteractive", "-Command", `Start-Process ${psSingleQuote(target)}`];
+    } else if (process.platform === "darwin") {
+      command = "open";
+      args = [target];
+    } else {
+      command = "xdg-open";
+      args = [target];
+    }
+    let settled = false;
+    let child;
+    try {
+      child = spawn5(command, args, {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    child.once("error", (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+    child.once("spawn", () => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.unref();
+      } catch {
+      }
+      resolve({ ok: true, url: target });
+    });
+  });
+}
+
 // src/cli/theme.js
 var PALETTES = {
   dark: {
@@ -5612,6 +5673,16 @@ data: ${JSON.stringify({ ok: true })}
         sendJson(res, 200, { text });
         return;
       }
+      if (req.method === "POST" && pathname === "/api/open-url") {
+        const body = await readJsonBody(req);
+        const target = String(body.url || "").trim();
+        if (!/^https?:\/\//i.test(target)) {
+          return sendJson(res, 400, { error: "Only http(s) URLs are allowed." });
+        }
+        await openExternalUrl(target);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
       if (req.method === "POST" && pathname === "/api/chat/stop") {
         if (activeAbort) {
           activeAbort.abort();
@@ -5929,7 +6000,7 @@ function openDesktopWindow(url, onExit) {
       "--metrics-recording-only",
       "--mute-audio=false"
     ];
-    const child = spawn5(runtime.bin, args, {
+    const child = spawn6(runtime.bin, args, {
       stdio: "ignore",
       windowsHide: false
     });
@@ -5944,11 +6015,11 @@ function openDesktopWindow(url, onExit) {
 }
 function openFallback(url) {
   if (process.platform === "win32") {
-    spawn5("cmd.exe", ["/c", "start", "", url], { stdio: "ignore", windowsHide: true, detached: true }).unref();
+    spawn6("cmd.exe", ["/c", "start", "", url], { stdio: "ignore", windowsHide: true, detached: true }).unref();
   } else if (process.platform === "darwin") {
-    spawn5("open", [url], { stdio: "ignore", detached: true }).unref();
+    spawn6("open", [url], { stdio: "ignore", detached: true }).unref();
   } else {
-    spawn5("xdg-open", [url], { stdio: "ignore", detached: true }).unref();
+    spawn6("xdg-open", [url], { stdio: "ignore", detached: true }).unref();
   }
 }
 async function main() {
