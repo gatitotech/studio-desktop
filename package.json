@@ -1,0 +1,17 @@
+{
+  "name": "gatita-studio-desktop",
+  "version": "1.2.0",
+  "description": "Gatita Studio Desktop — lightweight cross-platform native desktop app for Windows, macOS, and Linux.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node ./launcher.js",
+    "server": "node ./launcher.js --no-window",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build"
+  },
+  "license": "UNLICENSED"
+}
