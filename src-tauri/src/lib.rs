@@ -1,3 +1,4 @@
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -9,13 +10,27 @@ use std::os::windows::process::CommandExt;
 
 struct BackendState(Mutex<Option<Child>>);
 
+/// Strip the Windows `\\?\` verbatim prefix that `Path::canonicalize` / `resource_dir()`
+/// adds, because Node.js ESM fails with `EISDIR` when invoked with a `\\?\` script path.
+fn clean_path(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
 fn resolve_backend_script(app: &tauri::App) -> PathBuf {
     if let Ok(res_dir) = app.path().resource_dir() {
-        let bundled = res_dir.join("resources").join("backend.mjs");
+        let dir = clean_path(res_dir);
+        let bundled = dir.join("resources").join("backend.mjs");
         if bundled.exists() {
             return bundled;
         }
-        let flat = res_dir.join("backend.mjs");
+        let flat = dir.join("backend.mjs");
         if flat.exists() {
             return flat;
         }
@@ -23,12 +38,46 @@ fn resolve_backend_script(app: &tauri::App) -> PathBuf {
     PathBuf::from("launcher.js")
 }
 
+fn find_node_binary() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        for candidate in [
+            r"C:\Program Files\nodejs\node.exe",
+            r"C:\Program Files (x86)\nodejs\node.exe",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.exists() {
+                return p;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for candidate in [
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.exists() {
+                return p;
+            }
+        }
+    }
+    PathBuf::from("node")
+}
+
+fn log_startup_error(msg: &str) {
+    let log_path = std::env::temp_dir().join("gatita-studio-desktop.log");
+    let _ = fs::write(log_path, format!("{msg}\n"));
+}
+
 fn spawn_backend(script: PathBuf) -> Result<(Child, String), String> {
-    let mut cmd = Command::new("node");
+    let node_bin = find_node_binary();
+    let mut cmd = Command::new(&node_bin);
     cmd.arg(&script)
         .arg("--no-window")
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::piped());
 
     // Prevent a black console window from flashing on Windows when launched from Explorer.
     #[cfg(target_os = "windows")]
@@ -37,9 +86,13 @@ fn spawn_backend(script: PathBuf) -> Result<(Child, String), String> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start Gatita Studio backend (requires Node >= 24): {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "Failed to start Node.js ({}) with script {}: {e}",
+            node_bin.display(),
+            script.display()
+        )
+    })?;
 
     let stdout = child
         .stdout
@@ -53,7 +106,15 @@ fn spawn_backend(script: PathBuf) -> Result<(Child, String), String> {
             .read_line(&mut line)
             .map_err(|e| format!("Failed reading backend URL: {e}"))?;
         if read == 0 {
-            return Err("Backend exited before reporting URL".to_string());
+            let mut err_text = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut stderr, &mut err_text);
+            }
+            return Err(format!(
+                "Backend exited before reporting URL.\nScript: {}\nStderr: {}",
+                script.display(),
+                err_text.trim()
+            ));
         }
         if let Some(url) = line.trim().strip_prefix("GATITA_DESKTOP_URL=") {
             return Ok((child, url.to_string()));
@@ -67,18 +128,31 @@ pub fn run() {
         .manage(BackendState(Mutex::new(None)))
         .setup(|app| {
             let script = resolve_backend_script(app);
-            let (child, url) = spawn_backend(script)
-                .expect("Unable to launch Gatita Studio backend");
-
-            if let Some(state) = app.try_state::<BackendState>() {
-                if let Ok(mut guard) = state.0.lock() {
-                    *guard = Some(child);
+            match spawn_backend(script) {
+                Ok((child, url)) => {
+                    if let Some(state) = app.try_state::<BackendState>() {
+                        if let Ok(mut guard) = state.0.lock() {
+                            *guard = Some(child);
+                        }
+                    }
+                    if let Some(window) = app.get_webview_window("main") {
+                        if let Ok(parsed) = url.parse() {
+                            let _ = window.navigate(parsed);
+                        }
+                    }
                 }
-            }
-
-            if let Some(window) = app.get_webview_window("main") {
-                if let Ok(parsed) = url.parse() {
-                    let _ = window.navigate(parsed);
+                Err(err) => {
+                    log_startup_error(&err);
+                    if let Some(window) = app.get_webview_window("main") {
+                        let escaped = err
+                            .replace('\\', "\\\\")
+                            .replace('`', "\\`")
+                            .replace('$', "\\$");
+                        let _ = window.eval(&format!(
+                            "document.body.innerHTML = `<div style='padding:32px;font-family:monospace;color:#ff6b6b;background:#000;height:100vh'><h2>Gatita Studio failed to start</h2><pre style='white-space:pre-wrap;color:#ececec;margin-top:12px'>{}</pre><p style='color:#8a8a8a;margin-top:16px'>Make sure Node.js >= 24 is installed.</p></div>`;",
+                            escaped
+                        ));
+                    }
                 }
             }
             Ok(())

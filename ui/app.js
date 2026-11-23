@@ -1901,11 +1901,20 @@ function initWindowControls() {
   $('winMaxBtn')?.addEventListener('click', () => tauriWin.toggleMaximize());
   $('winCloseBtn')?.addEventListener('click', () => tauriWin.close());
 
-  // Double-click empty topbar space to maximize/restore
-  $('topHeader')?.addEventListener('dblclick', (e) => {
-    if (e.target.closest('button, input, .chat-tab')) return;
-    tauriWin.toggleMaximize();
-  });
+  const header = $('topHeader');
+  if (header) {
+    // Explicit startDragging on mousedown ensures smooth dragging on Linux WebKitGTK,
+    // Windows WebView2, and macOS WKWebView even over flex containers.
+    header.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      if (e.target.closest('button, input, a, .chat-tab, .pill')) return;
+      if (e.detail === 2) {
+        tauriWin.toggleMaximize();
+      } else {
+        tauriWin.startDragging();
+      }
+    });
+  }
 }
 
 async function init() {
