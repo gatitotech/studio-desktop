@@ -22,7 +22,7 @@ import { loadSkills } from '../src/skills/index.js';
 import { loadPlugins } from '../src/plugins/index.js';
 import { createMcpManager, loadMcpConfig } from '../src/mcp/index.js';
 import { discoverMcpServers } from '../src/mcp/discover.js';
-import { createComputerController } from '../src/computer/index.js';
+import { createComputerController, createComputerAgentManager } from '../src/computer/index.js';
 import { createTaskManager } from '../src/cli/tasks.js';
 import { writeClipboard, readClipboard } from '../src/cli/clipboard.js';
 import { openExternalUrl } from '../src/cli/openUrl.js';
@@ -253,6 +253,11 @@ export async function createDesktopServer({
   const mcp = createMcpManager({ cwd, config });
   loadMcpConfig({ cwd, config });
   const computer = createComputerController({ config });
+  const computerAgent = createComputerAgentManager({
+    computer,
+    config,
+    getApi: () => client,
+  });
   const tasks = createTaskManager();
 
   // Active agent state
@@ -987,6 +992,7 @@ export async function createDesktopServer({
           skills,
           mcp,
           computer,
+          computerAgent,
           taskManager: tasks,
           pluginTools: plugins?.tools || [],
           hooks: plugins?.hooks || [],
