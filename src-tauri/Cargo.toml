@@ -4,10 +4,10 @@ version = "1.2.0"
 description = "Gatita Studio Desktop — lightweight cross-platform native desktop app"
 authors = ["Gatita"]
 edition = "2021"
-default-run = "Gatita Studio"
+default-run = "gatita-studio"
 
 [[bin]]
-name = "Gatita Studio"
+name = "gatita-studio"
 path = "src/main.rs"
 
 [lib]
