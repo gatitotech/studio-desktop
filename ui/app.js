@@ -41,7 +41,7 @@ const state = {
   authenticated: false,
   online: false,
   savedEmail: '',
-  version: '1.2.2',
+  version: '1.2.3',
   cliVersion: '1.2.0',
   cwd: '',
   computerAvailable: false,
@@ -1479,9 +1479,15 @@ function openComputerModal() {
       <div class="setting-row ${avail ? '' : 'static'}" id="compToggleRow">
         <div>
           <div class="setting-label">Desktop control</div>
-          <div class="setting-detail">${avail ? 'Allow Gatita to take screenshots, move the mouse, click, scroll, and type' : 'Computer use is currently supported on Windows only'}</div>
+          <div class="setting-detail">${avail ? 'Grid-guided clicks, zoom regions, keyboard shortcuts, and timed sequences on any screen size' : 'Computer use is currently supported on Windows only'}</div>
         </div>
         ${avail ? `<span class="switch ${on ? 'on' : ''}"></span>` : '<span class="badge badge-off">Unavailable</span>'}
+      </div>
+      <div class="modal-divider"></div>
+      <div class="setting-row static" style="flex-direction:column;align-items:flex-start;gap:6px;">
+        <div class="setting-label">Capabilities</div>
+        <div class="setting-detail">• <b>All screen sizes &amp; DPI:</b> 16×10 visual grid (<code>A1–P10</code>) + <code>0–1000</code> normalized rulers + multi-monitor aware.</div>
+        <div class="setting-detail">• <b>Timed input sequences:</b> Chain clicks, shortcuts (<code>CTRL+S</code>, <code>WIN+R</code>, <code>ALT+TAB</code>), typing, and waits in one step.</div>
       </div>
       <div class="modal-divider"></div>
       <div class="setting-row static" style="flex-direction:column;align-items:flex-start;gap:6px;">

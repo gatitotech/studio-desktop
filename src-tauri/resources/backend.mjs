@@ -1152,6 +1152,261 @@ Available skills. Load one with the skill tool when the task matches:
 ${lines.join("\n")}`;
 }
 
+// src/computer/grid.js
+var DEFAULT_GRID_COLS = 16;
+var DEFAULT_GRID_ROWS = 10;
+var MAX_SEQUENCE_STEPS = 40;
+var MAX_WAIT_MS = 15e3;
+var MAX_SEQUENCE_WAIT_MS = 3e4;
+var ANCHORS = {
+  center: [0.5, 0.5],
+  c: [0.5, 0.5],
+  tl: [0.2, 0.2],
+  "top-left": [0.2, 0.2],
+  topleft: [0.2, 0.2],
+  tr: [0.8, 0.2],
+  "top-right": [0.8, 0.2],
+  topright: [0.8, 0.2],
+  bl: [0.2, 0.8],
+  "bottom-left": [0.2, 0.8],
+  bottomleft: [0.2, 0.8],
+  br: [0.8, 0.8],
+  "bottom-right": [0.8, 0.8],
+  bottomright: [0.8, 0.8],
+  top: [0.5, 0.2],
+  t: [0.5, 0.2],
+  bottom: [0.5, 0.8],
+  b: [0.5, 0.8],
+  left: [0.2, 0.5],
+  l: [0.2, 0.5],
+  right: [0.8, 0.5],
+  r: [0.8, 0.5]
+};
+function colIndexToLabel(index) {
+  let n = Math.trunc(Number(index));
+  if (!Number.isFinite(n) || n < 0) return "";
+  let out = "";
+  while (n >= 0) {
+    out = String.fromCharCode(65 + n % 26) + out;
+    n = Math.floor(n / 26) - 1;
+  }
+  return out;
+}
+function colLabelToIndex(label) {
+  const clean2 = String(label || "").trim().toUpperCase();
+  if (!/^[A-Z]+$/.test(clean2)) return -1;
+  let result = 0;
+  for (let i = 0; i < clean2.length; i += 1) {
+    result = result * 26 + (clean2.charCodeAt(i) - 64);
+  }
+  return result - 1;
+}
+function parseCellRef(cell, { cols = DEFAULT_GRID_COLS, rows = DEFAULT_GRID_ROWS } = {}) {
+  const text = String(cell || "").trim();
+  const match = /^([A-Za-z]+)\s*(\d+)(?:\s*:\s*([A-Za-z-]+))?$/.exec(text);
+  if (!match) {
+    throw new ToolError("bad_arguments", `Invalid grid cell "${text}". Expected e.g. "E4" or "E4:tl".`);
+  }
+  const col = colLabelToIndex(match[1]);
+  const rowNum = Number.parseInt(match[2], 10);
+  const row = rowNum - 1;
+  if (col < 0 || col >= cols || row < 0 || row >= rows) {
+    const maxCol = colIndexToLabel(cols - 1);
+    throw new ToolError("bad_arguments", `Grid cell "${text}" is out of range (valid: A1\u2013${maxCol}${rows}).`);
+  }
+  const anchorName = String(match[3] || "center").toLowerCase();
+  const anchor = ANCHORS[anchorName];
+  if (!anchor) {
+    throw new ToolError("bad_arguments", `Unknown cell anchor "${anchorName}". Use center, tl, tr, bl, br, top, bottom, left, or right.`);
+  }
+  const [ax, ay] = anchor;
+  const nx0 = col / cols * 1e3;
+  const ny0 = row / rows * 1e3;
+  const nx1 = (col + 1) / cols * 1e3;
+  const ny1 = (row + 1) / rows * 1e3;
+  const nx = (col + ax) / cols * 1e3;
+  const ny = (row + ay) / rows * 1e3;
+  return {
+    col,
+    row,
+    label: `${colIndexToLabel(col)}${rowNum}`,
+    nx,
+    ny,
+    box: { nx0, ny0, nx1, ny1 }
+  };
+}
+function parseRegionRef(region, { cols = DEFAULT_GRID_COLS, rows = DEFAULT_GRID_ROWS } = {}) {
+  if (!region) {
+    throw new ToolError("bad_arguments", "region cannot be empty.");
+  }
+  let nx0;
+  let ny0;
+  let nx1;
+  let ny1;
+  if (typeof region === "string") {
+    const text = region.trim();
+    const rangeMatch = /^([A-Za-z]+\s*\d+)\s*:\s*([A-Za-z]+\s*\d+)$/.exec(text);
+    if (rangeMatch) {
+      const a = parseCellRef(rangeMatch[1], { cols, rows });
+      const b = parseCellRef(rangeMatch[2], { cols, rows });
+      nx0 = Math.min(a.box.nx0, b.box.nx0);
+      ny0 = Math.min(a.box.ny0, b.box.ny0);
+      nx1 = Math.max(a.box.nx1, b.box.nx1);
+      ny1 = Math.max(a.box.ny1, b.box.ny1);
+    } else {
+      const single = parseCellRef(text, { cols, rows });
+      ({ nx0, ny0, nx1, ny1 } = single.box);
+    }
+  } else if (typeof region === "object") {
+    if (region.nx0 != null && region.ny0 != null && region.nx1 != null && region.ny1 != null) {
+      nx0 = Number(region.nx0);
+      ny0 = Number(region.ny0);
+      nx1 = Number(region.nx1);
+      ny1 = Number(region.ny1);
+    } else if (region.nx != null && region.ny != null && region.width != null && region.height != null) {
+      nx0 = Number(region.nx);
+      ny0 = Number(region.ny);
+      nx1 = nx0 + Number(region.width);
+      ny1 = ny0 + Number(region.height);
+    } else {
+      throw new ToolError("bad_arguments", "region object must have {nx0, ny0, nx1, ny1} or {nx, ny, width, height}.");
+    }
+  } else {
+    throw new ToolError("bad_arguments", 'region must be a cell/range string (e.g. "D4:G7") or normalized box.');
+  }
+  if (!Number.isFinite(nx0) || !Number.isFinite(ny0) || !Number.isFinite(nx1) || !Number.isFinite(ny1) || nx0 < 0 || ny0 < 0 || nx1 > 1e3 || ny1 > 1e3 || nx0 >= nx1 || ny0 >= ny1) {
+    throw new ToolError("bad_arguments", "region bounds must satisfy 0 <= nx0 < nx1 <= 1000 and 0 <= ny0 < ny1 <= 1000.");
+  }
+  return { nx0, ny0, nx1, ny1 };
+}
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+function resolvePoint(target = {}, frame = {}) {
+  const left = Number(frame.left) || 0;
+  const top = Number(frame.top) || 0;
+  const width = Number(frame.width) || 0;
+  const height = Number(frame.height) || 0;
+  const cols = Number(frame.cols) || DEFAULT_GRID_COLS;
+  const rows = Number(frame.rows) || DEFAULT_GRID_ROWS;
+  let rawX;
+  let rawY;
+  let nx;
+  let ny;
+  let via;
+  if (target.cell != null && String(target.cell).trim() !== "") {
+    if (width <= 0 || height <= 0) {
+      throw new ToolError("computer_no_frame", "Screen dimensions are unavailable to resolve grid cell.");
+    }
+    const parsed = parseCellRef(target.cell, { cols, rows });
+    nx = parsed.nx;
+    ny = parsed.ny;
+    rawX = Math.round(left + nx / 1e3 * width);
+    rawY = Math.round(top + ny / 1e3 * height);
+    via = "cell";
+  } else if (target.nx != null && target.ny != null && Number.isFinite(Number(target.nx)) && Number.isFinite(Number(target.ny))) {
+    if (width <= 0 || height <= 0) {
+      throw new ToolError("computer_no_frame", "Screen dimensions are unavailable to resolve normalized coordinates.");
+    }
+    nx = clamp(Number(target.nx), 0, 1e3);
+    ny = clamp(Number(target.ny), 0, 1e3);
+    rawX = Math.round(left + nx / 1e3 * width);
+    rawY = Math.round(top + ny / 1e3 * height);
+    via = "norm";
+  } else if (target.x != null && target.y != null && Number.isFinite(Number(target.x)) && Number.isFinite(Number(target.y))) {
+    rawX = Math.round(Number(target.x));
+    rawY = Math.round(Number(target.y));
+    nx = width > 0 ? clamp((rawX - left) / width * 1e3, 0, 1e3) : null;
+    ny = height > 0 ? clamp((rawY - top) / height * 1e3, 0, 1e3) : null;
+    via = "pixel";
+  } else {
+    throw new ToolError("bad_arguments", 'Target requires cell (e.g. "E4"), normalized nx/ny (0\u20131000), or pixel x/y.');
+  }
+  const x = width > 0 ? clamp(rawX, left, left + width - 1) : rawX;
+  const y = height > 0 ? clamp(rawY, top, top + height - 1) : rawY;
+  return { x, y, nx, ny, via };
+}
+function resolveCropPixels(regionBox, parentBounds) {
+  const pLeft = Number(parentBounds?.left) || 0;
+  const pTop = Number(parentBounds?.top) || 0;
+  const pWidth = Math.max(32, Number(parentBounds?.width) || 0);
+  const pHeight = Math.max(32, Number(parentBounds?.height) || 0);
+  let left = Math.round(pLeft + regionBox.nx0 / 1e3 * pWidth);
+  let top = Math.round(pTop + regionBox.ny0 / 1e3 * pHeight);
+  let right = Math.round(pLeft + regionBox.nx1 / 1e3 * pWidth);
+  let bottom = Math.round(pTop + regionBox.ny1 / 1e3 * pHeight);
+  left = clamp(left, pLeft, pLeft + pWidth - 32);
+  top = clamp(top, pTop, pTop + pHeight - 32);
+  right = clamp(Math.max(left + 32, right), left + 32, pLeft + pWidth);
+  bottom = clamp(Math.max(top + 32, bottom), top + 32, pTop + pHeight);
+  return {
+    left,
+    top,
+    width: right - left,
+    height: bottom - top
+  };
+}
+function formatTargetBrief(step = {}) {
+  if (step.cell) return String(step.cell);
+  if (step.nx != null && step.ny != null && Number.isFinite(Number(step.nx)) && Number.isFinite(Number(step.ny))) {
+    return `${Math.round(Number(step.nx))},${Math.round(Number(step.ny))}n`;
+  }
+  if (step.x != null && step.y != null && Number.isFinite(Number(step.x)) && Number.isFinite(Number(step.y))) {
+    return `${Math.round(Number(step.x))},${Math.round(Number(step.y))}`;
+  }
+  return "";
+}
+function formatStepSummary(step = {}) {
+  const action = String(step.action || "").trim();
+  switch (action) {
+    case "screenshot":
+      return step.region ? `screenshot (${typeof step.region === "string" ? step.region : "region"})` : "screenshot";
+    case "click": {
+      const count = Number(step.count) || (step.doubleClick ? 2 : 1);
+      const kind = count === 3 ? "triple-click" : count === 2 ? "double-click" : step.button && step.button !== "left" ? `${step.button}-click` : "click";
+      const target = formatTargetBrief(step);
+      return `${kind}${target ? ` ${target}` : ""}`;
+    }
+    case "move": {
+      const target = formatTargetBrief(step);
+      return `move${target ? ` ${target}` : ""}`;
+    }
+    case "drag": {
+      const from = formatTargetBrief({ cell: step.fromCell, nx: step.fromNx, ny: step.fromNy, x: step.fromX, y: step.fromY });
+      const to = formatTargetBrief({ cell: step.toCell, nx: step.toNx, ny: step.toNy, x: step.toX, y: step.toY });
+      return `drag ${from || "?"} \u2192 ${to || "?"}`;
+    }
+    case "scroll": {
+      const clicks = Math.trunc(Number(step.clicks) || 0);
+      const dir = step.horizontal ? clicks >= 0 ? "right" : "left" : clicks >= 0 ? "up" : "down";
+      return `scroll ${dir} ${Math.abs(clicks)}`;
+    }
+    case "type": {
+      const text = String(step.text || "");
+      const preview = text.length > 24 ? `${text.slice(0, 23)}\u2026` : text;
+      return `type ${JSON.stringify(preview)}`;
+    }
+    case "key":
+      return `key ${String(step.keys || "").trim()}`;
+    case "wait":
+      return `wait ${Math.max(0, Math.round(Number(step.ms) || 0))}ms`;
+    case "mouse_down":
+    case "mouse_up": {
+      const target = formatTargetBrief(step);
+      return `${action}${target ? ` ${target}` : ""}`;
+    }
+    default:
+      return action || "computer";
+  }
+}
+function formatSequenceSummary(steps = []) {
+  const list = Array.isArray(steps) ? steps : [];
+  if (!list.length) return "sequence (0 steps)";
+  const shown = list.slice(0, 5).map(formatStepSummary).join(" \u2192 ");
+  const tail = list.length > 5 ? ` \u2192 \u2026+${list.length - 5} more` : "";
+  return `sequence (${list.length} steps): ${shown}${tail}`;
+}
+
 // src/cli/agent.js
 var CONTEXT_FILE_NAMES = ["AGENTS.md", "GATITA.md", ".gatita/CONTEXT.md", ".gatita/context.md"];
 var MAX_CONTEXT_BYTES = 32 * 1024;
@@ -1188,6 +1443,11 @@ function buildWorkspaceContext({ cwd, model, plan, computerEnabled, skills, extr
     `Plan: ${plan || "free"}`,
     `Computer use: ${computerEnabled ? "enabled" : "off"}`
   ];
+  if (computerEnabled) {
+    lines.push(
+      'Computer use guidance: Take a screenshot first (16x10 grid A1\u2013P10 + 0\u20131000 rulers). Click/drag with `cell` ("E4", "E4:tl") or normalized `nx`/`ny` (0\u20131000) so it works on any screen size; use `region` ("D4:G6") to zoom for tiny UI targets; prefer keyboard shortcuts (`CTRL+L`, `WIN+R`, `ALT+TAB`) and chain timed steps with `action: "sequence"` (`delayMs`/`afterMs`/`wait`).'
+    );
+  }
   if (extra) lines.push("", extra);
   const skillText = skillsPrompt(skills);
   if (skillText) lines.push(skillText);
@@ -1510,7 +1770,10 @@ function describeToolCall(tool, args) {
   if (tool.name === "grep" || tool.name === "glob") return `${args.pattern || ""}${args.path ? ` in ${args.path}` : ""}`;
   if (tool.name === "webfetch") return String(args.url || "");
   if (tool.name === "websearch") return String(args.query || "");
-  if (tool.name === "computer") return `${args.action || ""}${args.keys ? ` ${args.keys}` : ""}`;
+  if (tool.name === "computer") {
+    if (args.action === "sequence") return formatSequenceSummary(args.steps);
+    return formatStepSummary(args);
+  }
   return "";
 }
 var PLAN_MODE_PROMPT = [
@@ -3088,7 +3351,7 @@ import path8 from "node:path";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 var HELPER = fileURLToPath(new URL("./win-helper.ps1", import.meta.url));
-function runPowerShell(payload, { timeoutMs = 25e3 } = {}) {
+function runPowerShell(payload, { timeoutMs = 3e4 } = {}) {
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
   return new Promise((resolve, reject) => {
     execFile(
@@ -3132,7 +3395,25 @@ function cleanOldShots() {
   } catch {
   }
 }
+function encodePngDataUrl(outputPath) {
+  try {
+    const buffer = fs6.readFileSync(outputPath);
+    if (buffer.length <= 5 * 1024 * 1024) {
+      return `data:image/png;base64,${buffer.toString("base64")}`;
+    }
+  } catch {
+  }
+  return "";
+}
+function hasAnyTarget(obj) {
+  if (!obj || typeof obj !== "object") return false;
+  if (obj.cell != null && String(obj.cell).trim() !== "") return true;
+  if (obj.nx != null && obj.ny != null && Number.isFinite(Number(obj.nx)) && Number.isFinite(Number(obj.ny))) return true;
+  if (obj.x != null && obj.y != null && Number.isFinite(Number(obj.x)) && Number.isFinite(Number(obj.y))) return true;
+  return false;
+}
 function createComputerController({ config }) {
+  let lastFrame = null;
   const enabled = () => {
     if (process.platform !== "win32") {
       throw new ToolError("computer_unsupported", "Computer use is only implemented on Windows right now.");
@@ -3144,49 +3425,328 @@ function createComputerController({ config }) {
       throw new ToolError("computer_missing", "The computer helper script is missing.");
     }
   };
+  async function fetchInfo() {
+    enabled();
+    return runPowerShell({ action: "info" });
+  }
+  async function ensureFrame() {
+    if (lastFrame && lastFrame.width > 0 && lastFrame.height > 0) return lastFrame;
+    const info = await fetchInfo();
+    const bounds = info.primaryBounds || { left: 0, top: 0, width: 1920, height: 1080 };
+    lastFrame = {
+      left: Number(bounds.left) || 0,
+      top: Number(bounds.top) || 0,
+      width: Number(bounds.width) || 1920,
+      height: Number(bounds.height) || 1080,
+      cols: DEFAULT_GRID_COLS,
+      rows: DEFAULT_GRID_ROWS,
+      isRegion: false
+    };
+    return lastFrame;
+  }
+  function updateFrameFromShot(shot, isRegion = false) {
+    lastFrame = {
+      left: Number(shot.boundsLeft) || 0,
+      top: Number(shot.boundsTop) || 0,
+      width: Number(shot.screenWidth) || 1920,
+      height: Number(shot.screenHeight) || 1080,
+      cols: Number(shot.cols) || DEFAULT_GRID_COLS,
+      rows: Number(shot.rows) || DEFAULT_GRID_ROWS,
+      isRegion
+    };
+  }
+  async function resolveStepTarget(target) {
+    if (target.cell == null && (target.nx == null || target.ny == null) && target.x != null && target.y != null && Number.isFinite(Number(target.x)) && Number.isFinite(Number(target.y)) && !lastFrame) {
+      return { x: Math.round(Number(target.x)), y: Math.round(Number(target.y)), via: "pixel" };
+    }
+    const frame = await ensureFrame();
+    return resolvePoint(target, frame);
+  }
+  function clampGridSize(value, min, max, fallback) {
+    const n = Math.trunc(Number(value));
+    if (!Number.isFinite(n) || n < min || n > max) return fallback;
+    return n;
+  }
   return {
     available: process.platform === "win32" && fs6.existsSync(HELPER),
     enabled: Boolean(config.computerUse),
-    async screenshot({ fullScreen = false } = {}) {
+    getFrame() {
+      return lastFrame;
+    },
+    info() {
+      return fetchInfo();
+    },
+    async screenshot({
+      fullScreen = false,
+      monitor,
+      region,
+      grid = true,
+      cols = DEFAULT_GRID_COLS,
+      rows = DEFAULT_GRID_ROWS,
+      showCursor = true
+    } = {}) {
       enabled();
+      const useCols = clampGridSize(cols, 4, 26, DEFAULT_GRID_COLS);
+      const useRows = clampGridSize(rows, 4, 20, DEFAULT_GRID_ROWS);
+      let crop = null;
+      if (region) {
+        const base = await ensureFrame();
+        const regionBox = parseRegionRef(region, { cols: base.cols, rows: base.rows });
+        crop = resolveCropPixels(regionBox, base);
+      }
       const dir = shotDirectory();
       fs6.mkdirSync(dir, { recursive: true });
       const outputPath = path8.join(dir, `shot-${Date.now()}.png`);
-      const result = await runPowerShell({ action: "screenshot", outputPath, fullScreen: Boolean(fullScreen) });
+      const payload = {
+        action: "screenshot",
+        outputPath,
+        fullScreen: Boolean(fullScreen),
+        grid: grid !== false,
+        cols: useCols,
+        rows: useRows,
+        showCursor: showCursor !== false
+      };
+      if (Number.isInteger(monitor)) payload.monitor = monitor;
+      if (crop) payload.crop = crop;
+      const result = await runPowerShell(payload);
       cleanOldShots();
-      let dataUrl = "";
-      try {
-        const buffer = fs6.readFileSync(outputPath);
-        if (buffer.length <= 5 * 1024 * 1024) {
-          dataUrl = `data:image/png;base64,${buffer.toString("base64")}`;
-        }
-      } catch {
+      updateFrameFromShot(result, Boolean(crop));
+      const dataUrl = encodePngDataUrl(outputPath);
+      return { ...result, dataUrl, isRegion: Boolean(crop) };
+    },
+    async move(xOrTarget, maybeY) {
+      enabled();
+      const target = typeof xOrTarget === "object" && xOrTarget !== null ? xOrTarget : { x: xOrTarget, y: maybeY };
+      const pt = await resolveStepTarget(target);
+      return runPowerShell({ action: "move", x: pt.x, y: pt.y });
+    },
+    async click(options = {}) {
+      enabled();
+      const payload = {
+        action: "click",
+        button: options.button || "left",
+        count: Math.max(1, Math.min(3, Math.trunc(Number(options.count) || (options.doubleClick ? 2 : 1))))
+      };
+      if (hasAnyTarget(options)) {
+        const pt = await resolveStepTarget(options);
+        payload.x = pt.x;
+        payload.y = pt.y;
       }
-      return { ...result, dataUrl };
+      return runPowerShell(payload);
     },
-    move(x, y) {
+    async scroll(options = {}) {
       enabled();
-      return runPowerShell({ action: "move", x, y });
+      const payload = {
+        action: "scroll",
+        clicks: options.clicks,
+        horizontal: Boolean(options.horizontal)
+      };
+      if (hasAnyTarget(options)) {
+        const pt = await resolveStepTarget(options);
+        payload.x = pt.x;
+        payload.y = pt.y;
+      }
+      return runPowerShell(payload);
     },
-    click({ x, y, button = "left", doubleClick = false } = {}) {
+    type(text, { charDelayMs = 6 } = {}) {
       enabled();
-      return runPowerShell({ action: "click", x, y, button, doubleClick: Boolean(doubleClick) });
+      return runPowerShell({ action: "type", text, charDelayMs });
     },
-    scroll({ x, y, clicks }) {
+    key(keys, { holdMs = 35 } = {}) {
       enabled();
-      return runPowerShell({ action: "scroll", x, y, clicks });
+      return runPowerShell({ action: "key", keys, holdMs });
     },
-    type(text) {
+    async drag(options = {}) {
       enabled();
-      return runPowerShell({ action: "type", text });
+      const fromPt = await resolveStepTarget({
+        cell: options.fromCell,
+        nx: options.fromNx,
+        ny: options.fromNy,
+        x: options.fromX,
+        y: options.fromY
+      });
+      const toPt = await resolveStepTarget({
+        cell: options.toCell,
+        nx: options.toNx,
+        ny: options.toNy,
+        x: options.toX,
+        y: options.toY
+      });
+      return runPowerShell({
+        action: "drag",
+        fromX: fromPt.x,
+        fromY: fromPt.y,
+        toX: toPt.x,
+        toY: toPt.y,
+        durationMs: Number.isFinite(Number(options.durationMs)) ? Math.round(Number(options.durationMs)) : 320
+      });
     },
-    key(keys) {
+    wait(ms) {
       enabled();
-      return runPowerShell({ action: "key", keys });
+      const clamped = Math.max(10, Math.min(MAX_WAIT_MS, Math.round(Number(ms) || 0)));
+      return runPowerShell({ action: "wait", ms: clamped }, { timeoutMs: Math.max(25e3, clamped + 1e4) });
     },
-    drag({ fromX, fromY, toX, toY }) {
+    async sequence({
+      steps = [],
+      screenshotAfter = true,
+      screenshotDelayMs = 250,
+      grid = true,
+      cols = DEFAULT_GRID_COLS,
+      rows = DEFAULT_GRID_ROWS,
+      fullScreen = false,
+      monitor
+    } = {}) {
       enabled();
-      return runPowerShell({ action: "drag", fromX, fromY, toX, toY });
+      if (!Array.isArray(steps) || !steps.length) {
+        throw new ToolError("bad_arguments", "sequence requires at least one step.");
+      }
+      if (steps.length > MAX_SEQUENCE_STEPS) {
+        throw new ToolError("bad_arguments", `sequence supports at most ${MAX_SEQUENCE_STEPS} steps.`);
+      }
+      let totalWaitMs = 0;
+      const addWait = (ms) => {
+        const n = Math.max(0, Math.round(Number(ms) || 0));
+        if (n > MAX_WAIT_MS) {
+          throw new ToolError("bad_arguments", `Each wait/delay in a sequence must be <= ${MAX_WAIT_MS}ms.`);
+        }
+        totalWaitMs += n;
+        if (totalWaitMs > MAX_SEQUENCE_WAIT_MS) {
+          throw new ToolError("bad_arguments", `Total sequence wait time exceeds ${MAX_SEQUENCE_WAIT_MS}ms.`);
+        }
+        return n;
+      };
+      const resolvedSteps = [];
+      for (const raw of steps) {
+        if (!raw || typeof raw !== "object") throw new ToolError("bad_arguments", "Each sequence step must be an object.");
+        const act = String(raw.action || "").trim();
+        const delayMs = raw.delayMs != null ? addWait(raw.delayMs) : 0;
+        const afterMs = raw.afterMs != null ? addWait(raw.afterMs) : 0;
+        const out = { action: act };
+        if (delayMs > 0) out.delayMs = delayMs;
+        if (afterMs > 0) out.afterMs = afterMs;
+        switch (act) {
+          case "move": {
+            const pt = await resolveStepTarget(raw);
+            out.x = pt.x;
+            out.y = pt.y;
+            break;
+          }
+          case "click": {
+            out.button = raw.button || "left";
+            out.count = Math.max(1, Math.min(3, Math.trunc(Number(raw.count) || (raw.doubleClick ? 2 : 1))));
+            if (hasAnyTarget(raw)) {
+              const pt = await resolveStepTarget(raw);
+              out.x = pt.x;
+              out.y = pt.y;
+            }
+            break;
+          }
+          case "mouse_down":
+          case "mouse_up": {
+            out.button = raw.button || "left";
+            if (hasAnyTarget(raw)) {
+              const pt = await resolveStepTarget(raw);
+              out.x = pt.x;
+              out.y = pt.y;
+            }
+            break;
+          }
+          case "drag": {
+            const fromPt = await resolveStepTarget({
+              cell: raw.fromCell,
+              nx: raw.fromNx,
+              ny: raw.fromNy,
+              x: raw.fromX,
+              y: raw.fromY
+            });
+            const toPt = await resolveStepTarget({
+              cell: raw.toCell,
+              nx: raw.toNx,
+              ny: raw.toNy,
+              x: raw.toX,
+              y: raw.toY
+            });
+            out.fromX = fromPt.x;
+            out.fromY = fromPt.y;
+            out.toX = toPt.x;
+            out.toY = toPt.y;
+            if (raw.durationMs != null) out.durationMs = Math.max(80, Math.min(3e3, Math.round(Number(raw.durationMs))));
+            break;
+          }
+          case "scroll": {
+            const clicks = Math.max(-20, Math.min(20, Math.trunc(Number(raw.clicks) || 0)));
+            if (!clicks) throw new ToolError("bad_arguments", "scroll step needs non-zero clicks.");
+            out.clicks = clicks;
+            out.horizontal = Boolean(raw.horizontal);
+            if (hasAnyTarget(raw)) {
+              const pt = await resolveStepTarget(raw);
+              out.x = pt.x;
+              out.y = pt.y;
+            }
+            break;
+          }
+          case "type": {
+            const text = String(raw.text ?? "");
+            if (!text) throw new ToolError("bad_arguments", "type step needs text.");
+            if (text.length > 1e4) throw new ToolError("too_long", "Text is limited to 10000 characters per action.");
+            out.text = text;
+            if (raw.charDelayMs != null) out.charDelayMs = Math.max(0, Math.min(50, Math.round(Number(raw.charDelayMs))));
+            break;
+          }
+          case "key": {
+            const keys = String(raw.keys || "").trim();
+            if (!keys) throw new ToolError("bad_arguments", "key step needs keys.");
+            out.keys = keys;
+            if (raw.holdMs != null) out.holdMs = Math.max(20, Math.min(3e3, Math.round(Number(raw.holdMs))));
+            break;
+          }
+          case "wait": {
+            const ms = addWait(raw.ms);
+            if (ms < 10) throw new ToolError("bad_arguments", "wait step needs ms >= 10.");
+            out.ms = ms;
+            break;
+          }
+          default:
+            throw new ToolError("bad_arguments", `Unknown sequence step action: ${act}`);
+        }
+        resolvedSteps.push(out);
+      }
+      let shotPayload = null;
+      let shotPath = null;
+      if (screenshotAfter !== false) {
+        const dir = shotDirectory();
+        fs6.mkdirSync(dir, { recursive: true });
+        shotPath = path8.join(dir, `shot-${Date.now()}.png`);
+        shotPayload = {
+          outputPath: shotPath,
+          fullScreen: Boolean(fullScreen),
+          grid: grid !== false,
+          cols: clampGridSize(cols, 4, 26, DEFAULT_GRID_COLS),
+          rows: clampGridSize(rows, 4, 20, DEFAULT_GRID_ROWS),
+          showCursor: true
+        };
+        if (Number.isInteger(monitor)) shotPayload.monitor = monitor;
+      }
+      const result = await runPowerShell(
+        {
+          action: "sequence",
+          steps: resolvedSteps,
+          screenshotAfter: shotPayload,
+          screenshotDelayMs: Math.max(0, Math.min(5e3, Math.round(Number(screenshotDelayMs ?? 250))))
+        },
+        { timeoutMs: Math.max(3e4, totalWaitMs + 2e4) }
+      );
+      let dataUrl = "";
+      if (result.screenshot && shotPath) {
+        cleanOldShots();
+        updateFrameFromShot(result.screenshot, false);
+        dataUrl = encodePngDataUrl(shotPath);
+      }
+      return {
+        ...result,
+        totalWaitMs,
+        screenshot: result.screenshot ? { ...result.screenshot, dataUrl } : null
+      };
     },
     cursor() {
       enabled();
@@ -3194,97 +3754,259 @@ function createComputerController({ config }) {
     }
   };
 }
-function describeTarget(x, y) {
-  if (Number.isFinite(x) && Number.isFinite(y)) return ` at ${x},${y}`;
-  return "";
+function formatResolutionLine(shot) {
+  const origin = shot.boundsLeft || shot.boundsTop ? ` origin (${shot.boundsLeft},${shot.boundsTop})` : "";
+  const monitors = Array.isArray(shot.monitors) && shot.monitors.length > 1 ? ` across ${shot.monitors.length} monitors` : "";
+  const gridNote = shot.cols && shot.rows ? ` Grid: cols A\u2013${String.fromCharCode(64 + Math.min(26, shot.cols))}, rows 1\u2013${shot.rows}, plus 0\u20131000 rulers.` : "";
+  return `Screenshot ${shot.screenWidth}x${shot.screenHeight}${origin}${monitors} (${shot.width}x${shot.height} image).${gridNote}`;
 }
 function createComputerTool({ computer }) {
+  const stepProperties = {
+    action: {
+      type: "string",
+      enum: ["move", "click", "drag", "scroll", "type", "key", "wait", "mouse_down", "mouse_up"],
+      description: "Input step to run."
+    },
+    cell: { type: "string", description: 'Grid cell target e.g. "E4", "E4:tl", "G7:bottom".' },
+    nx: { type: "number", description: "Normalized X (0\u20131000)." },
+    ny: { type: "number", description: "Normalized Y (0\u20131000)." },
+    x: { type: "integer", description: "Raw screen X pixel." },
+    y: { type: "integer", description: "Raw screen Y pixel." },
+    button: { type: "string", enum: ["left", "right", "middle"] },
+    count: { type: "integer", description: "1 = single, 2 = double, 3 = triple click." },
+    doubleClick: { type: "boolean" },
+    clicks: { type: "integer", description: "Scroll steps (+ up/right, - down/left)." },
+    horizontal: { type: "boolean", description: "Scroll horizontally." },
+    text: { type: "string", description: "Text to type." },
+    charDelayMs: { type: "integer", description: "Optional delay between typed chars (0\u201350ms)." },
+    keys: { type: "string", description: "Key or shortcut e.g. CTRL+S, WIN+R, ALT+TAB, ENTER." },
+    holdMs: { type: "integer", description: "How long to hold key/combo (20\u20133000ms)." },
+    fromCell: { type: "string" },
+    toCell: { type: "string" },
+    fromNx: { type: "number" },
+    fromNy: { type: "number" },
+    toNx: { type: "number" },
+    toNy: { type: "number" },
+    fromX: { type: "integer" },
+    fromY: { type: "integer" },
+    toX: { type: "integer" },
+    toY: { type: "integer" },
+    durationMs: { type: "integer", description: "Drag duration in ms." },
+    ms: { type: "integer", description: 'Milliseconds to wait (for action="wait").' },
+    delayMs: { type: "integer", description: "Wait ms BEFORE running this step." },
+    afterMs: { type: "integer", description: "Wait ms AFTER running this step." }
+  };
   return {
     name: "computer",
     group: "computer",
-    description: "Control the desktop: take screenshots, move the mouse, click, scroll, type text, and press keys. Requires explicit user approval for each action.",
+    description: [
+      "Control the desktop accurately at any screen resolution using a visual grid, normalized coordinates, keyboard shortcuts, and timed input sequences. Every action requires user approval unless allowed.",
+      "Recommended workflow:",
+      "1. Call screenshot first. Screenshots overlay a 16x10 grid (columns A\u2013P, rows 1\u201310) plus 0\u20131000 edge rulers and an orange cursor ring.",
+      '2. Click or drag using cell ("E4", or sub-cell "E4:tl", "E4:tr", "E4:bl", "E4:br", "E4:top", "E4:bottom", "E4:left", "E4:right") OR normalized nx/ny (0\u20131000) \u2014 works identically on 720p, 1080p, 4K, ultrawide, and multi-monitor displays.',
+      '3. For small/dense UI buttons, call screenshot with region (e.g. "D4:G6" or "E4") to zoom in with a fresh sub-grid; subsequent cell/nx/ny clicks target inside that zoomed region automatically.',
+      "4. Prefer keyboard shortcuts (WIN+R, CTRL+L, CTRL+S, ALT+TAB, CTRL+SHIFT+ESC, CTRL+1) when faster than mouse navigation.",
+      '5. Use action="sequence" to orchestrate multiple timed inputs (clicks, shortcuts, typing, wait/delayMs/afterMs) in one atomic call, returning a fresh screenshot after UI settles.'
+    ].join("\n"),
     parameters: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["screenshot", "move", "click", "scroll", "type", "key", "drag", "cursor"],
+          enum: ["screenshot", "click", "move", "drag", "scroll", "type", "key", "wait", "sequence", "cursor", "info"],
           description: "Action to perform."
         },
-        x: { type: "integer", description: "Screen x coordinate." },
-        y: { type: "integer", description: "Screen y coordinate." },
+        cell: { type: "string", description: 'Grid cell from the screenshot overlay, e.g. "E4", "G7:tl", "B2:bottom". Resolution-independent.' },
+        nx: { type: "number", description: "Normalized 0\u20131000 X coordinate within the last screenshot (0 left, 1000 right)." },
+        ny: { type: "number", description: "Normalized 0\u20131000 Y coordinate within the last screenshot (0 top, 1000 bottom)." },
+        x: { type: "integer", description: "Raw screen pixel X coordinate." },
+        y: { type: "integer", description: "Raw screen pixel Y coordinate." },
         button: { type: "string", enum: ["left", "right", "middle"], description: "Mouse button for click." },
+        count: { type: "integer", description: "Click count: 1 = single, 2 = double, 3 = triple." },
         doubleClick: { type: "boolean", description: "Double click instead of single click." },
-        clicks: { type: "integer", description: "Scroll wheels, positive is up." },
-        text: { type: "string", description: "Text to type." },
-        keys: { type: "string", description: "Key or combo, for example ENTER, CTRL+S, ALT+TAB." },
-        fromX: { type: "integer", description: "Drag start x." },
-        fromY: { type: "integer", description: "Drag start y." },
-        toX: { type: "integer", description: "Drag end x." },
-        toY: { type: "integer", description: "Drag end y." },
-        fullScreen: { type: "boolean", description: "Capture every monitor for screenshots." }
+        clicks: { type: "integer", description: "Scroll wheels (+ up/right, - down/left)." },
+        horizontal: { type: "boolean", description: "Scroll horizontally instead of vertically." },
+        text: { type: "string", description: "Text to type (supports Unicode and newlines)." },
+        charDelayMs: { type: "integer", description: "Delay between characters in ms (default 6)." },
+        keys: { type: "string", description: "Key or shortcut combo, e.g. ENTER, CTRL+S, WIN+R, ALT+TAB, CTRL+SHIFT+T, CTRL+1." },
+        holdMs: { type: "integer", description: "Hold duration for key/combo in ms (20\u20133000)." },
+        fromCell: { type: "string", description: "Drag start grid cell." },
+        toCell: { type: "string", description: "Drag end grid cell." },
+        fromNx: { type: "number", description: "Drag start normalized X (0\u20131000)." },
+        fromNy: { type: "number", description: "Drag start normalized Y (0\u20131000)." },
+        toNx: { type: "number", description: "Drag end normalized X (0\u20131000)." },
+        toNy: { type: "number", description: "Drag end normalized Y (0\u20131000)." },
+        fromX: { type: "integer", description: "Drag start pixel x." },
+        fromY: { type: "integer", description: "Drag start pixel y." },
+        toX: { type: "integer", description: "Drag end pixel x." },
+        toY: { type: "integer", description: "Drag end pixel y." },
+        durationMs: { type: "integer", description: "Drag duration in ms (80\u20133000)." },
+        ms: { type: "integer", description: 'Milliseconds to wait (10\u201315000, for action="wait").' },
+        region: { type: "string", description: 'Zoom into a cell or range on screenshot, e.g. "D4:G7" or "E4", drawing a finer sub-grid.' },
+        grid: { type: "boolean", description: "Overlay coordinate grid on screenshot (default true)." },
+        cols: { type: "integer", description: "Grid columns (4\u201326, default 16)." },
+        rows: { type: "integer", description: "Grid rows (4\u201320, default 10)." },
+        fullScreen: { type: "boolean", description: "Capture all monitors combined (virtual screen)." },
+        monitor: { type: "integer", description: 'Capture a specific monitor index (from action="info").' },
+        steps: {
+          type: "array",
+          description: 'Ordered list of timed input steps for action="sequence" (max 40).',
+          items: {
+            type: "object",
+            properties: stepProperties,
+            required: ["action"],
+            additionalProperties: false
+          }
+        },
+        screenshotAfter: { type: "boolean", description: "For sequence: capture a fresh gridded screenshot after steps finish (default true)." },
+        screenshotDelayMs: { type: "integer", description: "For sequence: ms to wait before taking screenshotAfter (default 250)." }
       },
       required: ["action"],
       additionalProperties: false
     },
-    async execute(args) {
+    async execute(args = {}) {
       if (!computer.available) throw new ToolError("computer_unsupported", "Computer use is not available on this platform.");
       const action = String(args.action || "");
       switch (action) {
+        case "info": {
+          const info = await computer.info();
+          const lines = [
+            `Primary: ${info.primaryBounds?.width}x${info.primaryBounds?.height} at (${info.primaryBounds?.left},${info.primaryBounds?.top})`,
+            `Virtual: ${info.virtualBounds?.width}x${info.virtualBounds?.height} at (${info.virtualBounds?.left},${info.virtualBounds?.top})`,
+            `Cursor: (${info.cursorX},${info.cursorY})`,
+            ...Array.isArray(info.monitors) ? info.monitors.map((m) => `Monitor ${m.index}${m.primary ? " (primary)" : ""}: ${m.width}x${m.height} at (${m.left},${m.top})`) : []
+          ];
+          return { title: "Screen & monitor info", output: lines.join("\n"), meta: info };
+        }
         case "screenshot": {
-          const shot = await computer.screenshot({ fullScreen: args.fullScreen });
+          const shot = await computer.screenshot({
+            fullScreen: args.fullScreen,
+            monitor: args.monitor,
+            region: args.region,
+            grid: args.grid,
+            cols: args.cols,
+            rows: args.rows
+          });
           return {
-            title: "Took a screenshot",
-            output: `Screenshot ${shot.screenWidth}x${shot.screenHeight} saved (${shot.width}x${shot.height} image). Use it to decide the next action.`,
+            title: args.region ? `Zoomed screenshot (${args.region})` : "Took a screenshot",
+            output: `${formatResolutionLine(shot)} Target with cell (e.g. "E4") or normalized nx/ny (0\u20131000).`,
             images: shot.dataUrl ? [{ dataUrl: shot.dataUrl, mediaType: "image/png" }] : [],
-            meta: { path: shot.path, screenWidth: shot.screenWidth, screenHeight: shot.screenHeight }
+            meta: {
+              path: shot.path,
+              boundsLeft: shot.boundsLeft,
+              boundsTop: shot.boundsTop,
+              screenWidth: shot.screenWidth,
+              screenHeight: shot.screenHeight,
+              cols: shot.cols,
+              rows: shot.rows
+            }
           };
         }
         case "move": {
-          if (!Number.isFinite(args.x) || !Number.isFinite(args.y)) throw new ToolError("bad_arguments", "move needs x and y.");
-          const result = await computer.move(args.x, args.y);
+          if (!hasAnyTarget(args)) {
+            throw new ToolError("bad_arguments", "move needs cell, nx/ny, or x/y.");
+          }
+          const result = await computer.move({ cell: args.cell, nx: args.nx, ny: args.ny, x: args.x, y: args.y });
           return { title: `Moved to ${result.x},${result.y}`, output: `Moved the mouse to ${result.x},${result.y}.` };
         }
         case "click": {
           const result = await computer.click({
-            x: Number.isFinite(args.x) ? args.x : void 0,
-            y: Number.isFinite(args.y) ? args.y : void 0,
+            cell: args.cell,
+            nx: args.nx,
+            ny: args.ny,
+            x: args.x,
+            y: args.y,
             button: args.button || "left",
+            count: args.count,
             doubleClick: Boolean(args.doubleClick)
           });
           return {
-            title: `${args.doubleClick ? "Double clicked" : "Clicked"} ${result.button}${describeTarget(args.x, args.y)}`,
-            output: `${args.doubleClick ? "Double clicked" : "Clicked"} ${result.button} at ${result.x},${result.y}.`
+            title: formatStepSummary(args),
+            output: `Clicked ${result.button} (x${result.count || 1}) at ${result.x},${result.y}.`
           };
         }
         case "scroll": {
           const clicks = Math.max(-20, Math.min(20, Math.trunc(Number(args.clicks) || 0)));
           if (!clicks) throw new ToolError("bad_arguments", "scroll needs a non-zero clicks value.");
           const result = await computer.scroll({
-            x: Number.isFinite(args.x) ? args.x : void 0,
-            y: Number.isFinite(args.y) ? args.y : void 0,
-            clicks
+            cell: args.cell,
+            nx: args.nx,
+            ny: args.ny,
+            x: args.x,
+            y: args.y,
+            clicks,
+            horizontal: Boolean(args.horizontal)
           });
-          return { title: `Scrolled ${clicks > 0 ? "up" : "down"}`, output: `Scrolled ${Math.abs(result.clicks)} wheel steps.` };
+          return {
+            title: formatStepSummary({ ...args, clicks }),
+            output: `Scrolled ${result.horizontal ? "horizontally" : "vertically"} ${Math.abs(result.clicks)} wheel steps.`
+          };
         }
         case "type": {
           const text = String(args.text ?? "");
           if (!text) throw new ToolError("bad_arguments", "type needs text.");
           if (text.length > 1e4) throw new ToolError("too_long", "Text is limited to 10000 characters per action.");
-          const result = await computer.type(text);
+          const result = await computer.type(text, { charDelayMs: args.charDelayMs });
           return { title: `Typed ${result.characters} characters`, output: `Typed ${result.characters} characters.` };
         }
         case "key": {
           const keys = String(args.keys || "").trim();
           if (!keys) throw new ToolError("bad_arguments", "key needs a key or combination.");
-          const result = await computer.key(keys);
+          const result = await computer.key(keys, { holdMs: args.holdMs });
           return { title: `Pressed ${result.keys}`, output: `Pressed ${result.keys}.` };
         }
         case "drag": {
-          const values = [args.fromX, args.fromY, args.toX, args.toY].map(Number);
-          if (values.some((value) => !Number.isFinite(value))) throw new ToolError("bad_arguments", "drag needs fromX, fromY, toX, toY.");
-          await computer.drag({ fromX: values[0], fromY: values[1], toX: values[2], toY: values[3] });
-          return { title: `Dragged to ${values[2]},${values[3]}`, output: `Dragged from ${values[0]},${values[1]} to ${values[2]},${values[3]}.` };
+          const hasFrom = hasAnyTarget({ cell: args.fromCell, nx: args.fromNx, ny: args.fromNy, x: args.fromX, y: args.fromY });
+          const hasTo = hasAnyTarget({ cell: args.toCell, nx: args.toNx, ny: args.toNy, x: args.toX, y: args.toY });
+          if (!hasFrom || !hasTo) {
+            throw new ToolError("bad_arguments", "drag needs start (fromCell / fromNx,fromNy / fromX,fromY) and end (toCell / toNx,toNy / toX,toY).");
+          }
+          const result = await computer.drag({
+            fromCell: args.fromCell,
+            fromNx: args.fromNx,
+            fromNy: args.fromNy,
+            fromX: args.fromX,
+            fromY: args.fromY,
+            toCell: args.toCell,
+            toNx: args.toNx,
+            toNy: args.toNy,
+            toX: args.toX,
+            toY: args.toY,
+            durationMs: args.durationMs
+          });
+          return {
+            title: formatStepSummary(args),
+            output: `Dragged from ${result.fromX},${result.fromY} to ${result.toX},${result.toY}.`
+          };
+        }
+        case "wait": {
+          const ms = Number(args.ms);
+          if (!Number.isFinite(ms) || ms < 10 || ms > MAX_WAIT_MS) {
+            throw new ToolError("bad_arguments", `wait needs ms between 10 and ${MAX_WAIT_MS}.`);
+          }
+          const result = await computer.wait(ms);
+          return { title: `Waited ${result.waitedMs}ms`, output: `Waited ${result.waitedMs}ms.` };
+        }
+        case "sequence": {
+          const result = await computer.sequence({
+            steps: args.steps,
+            screenshotAfter: args.screenshotAfter,
+            screenshotDelayMs: args.screenshotDelayMs,
+            grid: args.grid,
+            cols: args.cols,
+            rows: args.rows,
+            fullScreen: args.fullScreen,
+            monitor: args.monitor
+          });
+          const shot = result.screenshot;
+          const summary = formatSequenceSummary(args.steps);
+          const shotLine = shot ? ` ${formatResolutionLine(shot)}` : "";
+          return {
+            title: `Ran ${result.completedSteps} timed input steps`,
+            output: `${summary}.${shotLine}`,
+            images: shot?.dataUrl ? [{ dataUrl: shot.dataUrl, mediaType: "image/png" }] : [],
+            meta: { completedSteps: result.completedSteps, totalWaitMs: result.totalWaitMs, screenshot: shot ? { path: shot.path, screenWidth: shot.screenWidth, screenHeight: shot.screenHeight } : null }
+          };
         }
         case "cursor": {
           const result = await computer.cursor();
@@ -5418,7 +6140,7 @@ var GLYPHS = {
 };
 
 // desktop/server.js
-var DESKTOP_VERSION = "1.2.2";
+var DESKTOP_VERSION = "1.2.3";
 var DESKTOP_RELEASE_API = "https://api.github.com/repos/gatitotech/studio-desktop/releases/latest";
 var __dirname = path13.dirname(fileURLToPath2(import.meta.url));
 var UI_DIR = path13.join(__dirname, "ui");

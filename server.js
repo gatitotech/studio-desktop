@@ -37,7 +37,7 @@ import { PALETTES, THEME_NAMES, THEME_LABELS, GLYPHS } from '../src/cli/theme.js
 import { CLIENT_VERSION, USER_AGENT } from '../src/shared/protocol.js';
 import { basenameForDisplay, randomId } from '../src/shared/util.js';
 
-const DESKTOP_VERSION = '1.2.2';
+const DESKTOP_VERSION = '1.2.3';
 const DESKTOP_RELEASE_API = 'https://api.github.com/repos/gatitotech/studio-desktop/releases/latest';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
