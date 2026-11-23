@@ -3,17 +3,17 @@
 
 
 // desktop/launcher.js
-import fs11 from "node:fs";
-import os6 from "node:os";
-import path13 from "node:path";
+import fs12 from "node:fs";
+import os7 from "node:os";
+import path14 from "node:path";
 import { spawn as spawn6 } from "node:child_process";
 
 // desktop/server.js
 import http from "node:http";
-import fs10 from "node:fs";
-import os5 from "node:os";
-import path12 from "node:path";
-import crypto2 from "node:crypto";
+import fs11 from "node:fs";
+import os6 from "node:os";
+import path13 from "node:path";
+import crypto3 from "node:crypto";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/shared/protocol.js
@@ -124,6 +124,18 @@ function estimateMessagesTokens(messages) {
   }
   return total;
 }
+function trimDecimal(value) {
+  const rounded = Math.round(value * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+function formatBytes(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0) return "0 B";
+  if (number < 1024) return `${Math.round(number)} B`;
+  if (number < 1024 * 1024) return `${trimDecimal(number / 1024)} KB`;
+  if (number < 1024 * 1024 * 1024) return `${trimDecimal(number / (1024 * 1024))} MB`;
+  return `${trimDecimal(number / (1024 * 1024 * 1024))} GB`;
+}
 function parseBoolean(value, fallback = false) {
   if (value === void 0 || value === null || value === "") return fallback;
   if (typeof value === "boolean") return value;
@@ -131,6 +143,11 @@ function parseBoolean(value, fallback = false) {
   if (["1", "true", "yes", "on", "y"].includes(text)) return true;
   if (["0", "false", "no", "off", "n"].includes(text)) return false;
   return fallback;
+}
+function basenameForDisplay(value) {
+  const text = String(value ?? "");
+  const parts = text.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || text;
 }
 
 // src/cli/paths.js
@@ -413,7 +430,7 @@ function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = "", timeoutMs
     getChatTimeoutMs() {
       return activeChatTimeoutMs;
     },
-    async request(path14, { method = "GET", body, signal, timeoutMs: override, headers = {} } = {}) {
+    async request(path15, { method = "GET", body, signal, timeoutMs: override, headers = {} } = {}) {
       const requestId = randomId("cli");
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), Math.max(1e3, Number(override) || timeoutMs));
@@ -429,7 +446,7 @@ function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = "", timeoutMs
         };
         if (client.token) requestHeaders.authorization = `Bearer ${client.token}`;
         if (body !== void 0) requestHeaders["content-type"] = "application/json";
-        const response = await fetchFn(`${baseUrl}${path14}`, {
+        const response = await fetchFn(`${baseUrl}${path15}`, {
           method,
           headers: requestHeaders,
           body: body === void 0 ? void 0 : JSON.stringify(body),
@@ -3720,8 +3737,8 @@ function extractProcesses(rows) {
 async function discoverMcpServers({ ports = DEFAULT_PORTS, timeoutMs = 700 } = {}) {
   const http2 = [];
   await Promise.all(ports.map(async (port) => {
-    for (const path14 of PROBE_PATHS) {
-      const found = await probeUrl(`http://127.0.0.1:${port}${path14}`, timeoutMs);
+    for (const path15 of PROBE_PATHS) {
+      const found = await probeUrl(`http://127.0.0.1:${port}${path15}`, timeoutMs);
       if (found) {
         http2.push(found);
         return;
@@ -5044,6 +5061,211 @@ function openExternalUrl(url) {
   });
 }
 
+// src/cli/update.js
+import crypto2 from "node:crypto";
+import fs10 from "node:fs";
+import os5 from "node:os";
+import path12 from "node:path";
+import { execFileSync } from "node:child_process";
+var UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1e3;
+var MAX_UPDATE_BYTES = 100 * 1024 * 1024;
+var MANIFEST_URL = `${DEFAULT_SERVER_URL}/install/manifest.json`;
+var DOWNLOAD_URL = `${DEFAULT_SERVER_URL}/download/gatita-studio-latest.tgz`;
+function updateStatePath() {
+  return path12.join(filePaths().home, "update-state.json");
+}
+function readUpdateState() {
+  return readJsonFile(updateStatePath(), {}) || {};
+}
+function writeUpdateState(state) {
+  writeJsonFile(updateStatePath(), state);
+}
+function compareVersions(left, right) {
+  const parse = (value) => String(value || "").trim().replace(/^v/i, "").split(/[.+-]/).slice(0, 3).map((part) => Number.parseInt(part, 10) || 0);
+  const a = parse(left);
+  const b = parse(right);
+  for (let index = 0; index < 3; index += 1) {
+    if (a[index] !== b[index]) return a[index] > b[index] ? 1 : -1;
+  }
+  return 0;
+}
+function normalizeSha256(value) {
+  const text = String(value || "").trim().toLowerCase();
+  return /^[a-f0-9]{64}$/.test(text) ? text : null;
+}
+function resolveDownloadUrl(value) {
+  const fallback = DOWNLOAD_URL;
+  if (!value) return fallback;
+  try {
+    const url = new URL(String(value), `${DEFAULT_SERVER_URL}/download/`);
+    const base = new URL(DEFAULT_SERVER_URL);
+    if (url.origin !== base.origin) return fallback;
+    if (!url.href.startsWith(`${DEFAULT_SERVER_URL}/`)) return fallback;
+    if (url.protocol !== "https:") return fallback;
+    return url.href;
+  } catch {
+    return fallback;
+  }
+}
+async function fetchJson(url, { timeoutMs = 1e4 } = {}) {
+  if (!String(url).startsWith("https://")) {
+    throw new Error("Update checks must use HTTPS.");
+  }
+  const response = await fetch(url, {
+    headers: { "user-agent": USER_AGENT },
+    redirect: "follow",
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  if (!response.ok) {
+    throw new Error(`manifest request failed with status ${response.status}`);
+  }
+  const text = await response.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error("manifest response was not valid JSON");
+  }
+}
+async function checkForUpdate({ force = false } = {}) {
+  const state = readUpdateState();
+  const now = Date.now();
+  const lastCheck = Number(state.lastCheckAt || 0);
+  if (!force && lastCheck && now - lastCheck < UPDATE_CHECK_INTERVAL_MS) {
+    return { ...state, checked: false };
+  }
+  let latest;
+  try {
+    latest = await fetchJson(MANIFEST_URL);
+  } catch (error) {
+    const message = String(error?.message || error);
+    writeUpdateState({ ...state, lastCheckAt: now, error: message });
+    return { ...state, checked: false, error: message };
+  }
+  const version = String(latest?.version || "").trim();
+  const outOfDate = Boolean(version) && compareVersions(version, CLIENT_VERSION) > 0;
+  const nextState = {
+    ...state,
+    lastCheckAt: now,
+    checked: true,
+    latestVersion: version,
+    outOfDate,
+    tarball: resolveDownloadUrl(latest?.download || latest?.tarball),
+    sha256: normalizeSha256(latest?.sha256),
+    size: Number(latest?.size) || null,
+    error: null
+  };
+  writeUpdateState(nextState);
+  return nextState;
+}
+function isOutOfDate(state) {
+  return Boolean(state?.outOfDate && state?.latestVersion && compareVersions(state.latestVersion, CLIENT_VERSION) > 0);
+}
+function formatUpdateNotice(state) {
+  if (!isOutOfDate(state)) return null;
+  return {
+    current: CLIENT_VERSION,
+    latest: state.latestVersion,
+    message: `Gatita Studio ${state.latestVersion} is available (you have ${CLIENT_VERSION}). Run /update or gatita-studio update to upgrade.`,
+    size: state.size ? formatBytes(state.size) : null
+  };
+}
+async function downloadUpdate({ tarballUrl, onProgress, timeoutMs = 6e4 } = {}) {
+  if (!tarballUrl) throw new Error("No update tarball URL available.");
+  if (!String(tarballUrl).startsWith("https://")) {
+    throw new Error("Update downloads must use HTTPS.");
+  }
+  const response = await fetch(tarballUrl, {
+    headers: { "user-agent": USER_AGENT },
+    redirect: "follow",
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  if (!response.ok) {
+    throw new Error(`download failed with status ${response.status}`);
+  }
+  const total = Number(response.headers.get("content-length") || 0);
+  if (total > MAX_UPDATE_BYTES) {
+    throw new Error("The update download is larger than expected.");
+  }
+  if (!response.body) {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    onProgress?.({ received: buffer.length, total });
+    return buffer;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let received = 0;
+  for (; ; ) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    received += value.byteLength;
+    if (received > MAX_UPDATE_BYTES) {
+      await reader.cancel().catch(() => {
+      });
+      throw new Error("The update download is larger than expected.");
+    }
+    chunks.push(Buffer.from(value));
+    onProgress?.({ received, total });
+  }
+  return Buffer.concat(chunks);
+}
+function verifyTarball(buffer, expectedSha256) {
+  const expected = normalizeSha256(expectedSha256);
+  if (!expected) {
+    throw new Error("The update manifest did not include a valid SHA-256 checksum.");
+  }
+  const actual = crypto2.createHash("sha256").update(buffer).digest("hex");
+  if (actual !== expected) {
+    throw new Error(`Checksum mismatch (expected ${expected}, got ${actual}). Update aborted.`);
+  }
+  return actual;
+}
+function npmCliCandidates() {
+  const binDir = path12.dirname(process.execPath);
+  return [
+    process.env.npm_execpath,
+    path12.join(binDir, "node_modules", "npm", "bin", "npm-cli.js"),
+    path12.resolve(binDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
+    "/usr/lib/node_modules/npm/bin/npm-cli.js",
+    "/usr/local/lib/node_modules/npm/bin/npm-cli.js"
+  ].filter(Boolean);
+}
+function npmInvocation(tarballPath) {
+  for (const candidate of npmCliCandidates()) {
+    if (fs10.existsSync(candidate)) {
+      return {
+        file: process.execPath,
+        args: [candidate, "install", "-g", tarballPath],
+        shell: false
+      };
+    }
+  }
+  return {
+    file: process.platform === "win32" ? "npm.cmd" : "npm",
+    args: ["install", "-g", tarballPath],
+    shell: process.platform === "win32"
+  };
+}
+function installTarball(buffer, { sha256 } = {}) {
+  verifyTarball(buffer, sha256);
+  const tmpDir = fs10.mkdtempSync(path12.join(os5.tmpdir(), "gatita-update-"));
+  const tarballPath = path12.join(tmpDir, "gatita-studio.tgz");
+  fs10.writeFileSync(tarballPath, buffer);
+  try {
+    const invocation = npmInvocation(tarballPath);
+    const output = execFileSync(invocation.file, invocation.args, {
+      encoding: "utf8",
+      shell: invocation.shell,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    return { ok: true, output: String(output || "").trim() };
+  } catch (error) {
+    const detail = String(error?.stderr || error?.stdout || error?.message || "npm install failed.").trim();
+    throw new Error(`npm install failed: ${detail.slice(0, 1e3)}`);
+  } finally {
+    fs10.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 // src/cli/theme.js
 var PALETTES = {
   dark: {
@@ -5196,8 +5418,10 @@ var GLYPHS = {
 };
 
 // desktop/server.js
-var __dirname = path12.dirname(fileURLToPath2(import.meta.url));
-var UI_DIR = path12.join(__dirname, "ui");
+var DESKTOP_VERSION = "1.2.2";
+var DESKTOP_RELEASE_API = "https://api.github.com/repos/gatitotech/studio-desktop/releases/latest";
+var __dirname = path13.dirname(fileURLToPath2(import.meta.url));
+var UI_DIR = path13.join(__dirname, "ui");
 var MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
   ".css": "text/css; charset=utf-8",
@@ -5245,11 +5469,122 @@ function sendJson(res, status, data) {
 function resolveDefaultCwd(initialCwd) {
   if (initialCwd) {
     try {
-      if (fs10.statSync(initialCwd).isDirectory()) return path12.resolve(initialCwd);
+      if (fs11.statSync(initialCwd).isDirectory()) return path13.resolve(initialCwd);
     } catch {
     }
   }
   return process.cwd();
+}
+function projectAgentsTemplate(cwd) {
+  const name = basenameForDisplay(cwd) || "project";
+  let packageInfo = null;
+  try {
+    packageInfo = JSON.parse(fs11.readFileSync(path13.join(cwd, "package.json"), "utf8"));
+  } catch {
+    packageInfo = null;
+  }
+  const scripts = packageInfo?.scripts && typeof packageInfo.scripts === "object" ? packageInfo.scripts : {};
+  const lines = [
+    "# AGENTS.md",
+    "",
+    `Notes for Gatita Studio while working in ${name}.`,
+    "",
+    "## Project",
+    `- Path: ${cwd}`,
+    `- Name: ${packageInfo?.name || name}`
+  ];
+  if (packageInfo?.description) lines.push(`- Summary: ${packageInfo.description}`);
+  lines.push("", "## Commands");
+  if (Object.keys(scripts).length) {
+    for (const [key, value] of Object.entries(scripts)) {
+      lines.push(`- ${key}: \`${value}\``);
+    }
+  } else {
+    lines.push("- install: (fill in)", "- test: (fill in)", "- build: (fill in)");
+  }
+  lines.push(
+    "",
+    "## Conventions",
+    "- Read files before editing them.",
+    "- Match the existing style and structure.",
+    "- Run the tests before claiming a change works.",
+    "- Keep changes focused; do not rewrite unrelated code.",
+    ""
+  );
+  return lines.join("\n");
+}
+function pickPlatformReleaseAsset(assets, platform = process.platform) {
+  const list = Array.isArray(assets) ? assets : [];
+  const urls = list.map((a) => ({ name: String(a?.name || ""), url: String(a?.browser_download_url || "") })).filter((a) => a.url);
+  if (platform === "win32") {
+    return urls.find((a) => /-setup\.exe$/i.test(a.name) || /\.exe$/i.test(a.name)) || urls.find((a) => /\.msi$/i.test(a.name)) || null;
+  }
+  if (platform === "darwin") {
+    const arch = process.arch === "arm64" ? /aarch64|arm64/i : /x64|x86_64/i;
+    return urls.find((a) => /\.dmg$/i.test(a.name) && arch.test(a.name)) || urls.find((a) => /\.dmg$/i.test(a.name)) || null;
+  }
+  return urls.find((a) => /\.AppImage$/i.test(a.name)) || urls.find((a) => /\.deb$/i.test(a.name)) || null;
+}
+async function checkDesktopReleaseUpdate() {
+  try {
+    const response = await fetch(DESKTOP_RELEASE_API, {
+      headers: {
+        accept: "application/vnd.github+json",
+        "user-agent": USER_AGENT
+      },
+      signal: AbortSignal.timeout(8e3)
+    });
+    if (!response.ok) return { available: false, latestVersion: null, error: `GitHub returned ${response.status}` };
+    const release = await response.json();
+    const tag = String(release?.tag_name || "").trim().replace(/^v/i, "");
+    if (!tag) return { available: false, latestVersion: null };
+    const available = compareVersions(tag, DESKTOP_VERSION) > 0;
+    const asset = pickPlatformReleaseAsset(release?.assets);
+    return {
+      available,
+      latestVersion: tag,
+      releaseUrl: String(release?.html_url || "https://github.com/gatitotech/studio-desktop/releases"),
+      downloadUrl: asset?.url || String(release?.html_url || ""),
+      assetName: asset?.name || "",
+      notes: String(release?.body || "").slice(0, 2e3)
+    };
+  } catch (error) {
+    return { available: false, latestVersion: null, error: String(error?.message || error) };
+  }
+}
+function serializeMcp(mcp) {
+  const servers = [...mcp.clients.entries()].map(([name, c]) => ({
+    name,
+    tools: (Array.isArray(c.tools) ? c.tools : []).map((t) => ({
+      name: t.name,
+      description: t.description || ""
+    }))
+  }));
+  return {
+    servers,
+    errors: Array.isArray(mcp.errors) ? mcp.errors : []
+  };
+}
+function serializePlugins(pluginsData) {
+  const list = Array.isArray(pluginsData?.plugins) ? pluginsData.plugins : Array.isArray(pluginsData) ? pluginsData : [];
+  const commands = Array.isArray(pluginsData?.commands) ? pluginsData.commands : [];
+  const tools = Array.isArray(pluginsData?.tools) ? pluginsData.tools : [];
+  return list.map((p) => ({
+    name: p.name,
+    version: p.version || "",
+    commands: commands.filter((c) => c.plugin === p.name).map((c) => ({ name: c.name, description: c.description || "" })),
+    tools: tools.filter((t) => t.plugin === p.name).map((t) => ({ name: t.name, description: t.description || "" }))
+  }));
+}
+function serializeTasks(tasks) {
+  return tasks.list().map((t) => ({
+    id: t.id,
+    name: t.name,
+    summary: t.summary || "",
+    status: t.status,
+    startedAt: t.startedAt,
+    finishedAt: t.finishedAt || null
+  }));
 }
 async function createDesktopServer({
   port = 0,
@@ -5259,7 +5594,7 @@ async function createDesktopServer({
   client: initialClient,
   onShutdown
 } = {}) {
-  const sessionToken = crypto2.randomBytes(24).toString("hex");
+  const sessionToken = crypto3.randomBytes(24).toString("hex");
   const config = loadConfig();
   const store = openLocalStore(dbPath || config.paths.db);
   let cwd = resolveDefaultCwd(initialCwd);
@@ -5278,13 +5613,16 @@ async function createDesktopServer({
   loadMcpConfig({ cwd, config });
   const computer = createComputerController({ config });
   const tasks = createTaskManager();
+  let closed = false;
   let running = false;
   let activeAbort = null;
   let activeChatId = null;
   let activeRunStartedAt = 0;
   let activeGoal = "";
+  let pendingPlan = null;
+  let steeringQueue = [];
   const pendingApprovals = /* @__PURE__ */ new Map();
-  const pendingAsks = /* @__PURE__ */ new Map();
+  const activeQuestions = /* @__PURE__ */ new Map();
   const sseClients = /* @__PURE__ */ new Set();
   function broadcast(event, data) {
     const payload = `event: ${event}
@@ -5299,6 +5637,8 @@ data: ${JSON.stringify(data)}
       }
     }
   }
+  mcp.connectAll().then(() => broadcast("mcp_updated", serializeMcp(mcp))).catch(() => {
+  });
   async function refreshSession() {
     const token = initialClient ? client.token : authToken(config.serverUrl);
     if (!initialClient) client.setToken(token);
@@ -5364,13 +5704,17 @@ data: ${JSON.stringify(data)}
       authenticated: Boolean(me && client.token),
       online,
       savedEmail,
-      version: "1.2.1",
+      version: DESKTOP_VERSION,
+      cliVersion: CLIENT_VERSION,
       platform: process.platform,
       cwd,
-      homeDir: os5.homedir(),
+      homeDir: os6.homedir(),
       running,
       activeRunStartedAt,
       activeGoal,
+      computerAvailable: Boolean(computer.available),
+      pendingPlan,
+      steeringCount: steeringQueue.length,
       config: {
         ...config,
         paths: void 0,
@@ -5385,8 +5729,16 @@ data: ${JSON.stringify(data)}
       messages,
       todos,
       context,
-      skills: (Array.isArray(skills) ? skills : []).map((s) => ({ name: s.name, description: s.description || "", source: s.source || "" })),
-      plugins: (Array.isArray(plugins?.plugins) ? plugins.plugins : Array.isArray(plugins) ? plugins : []).map((p) => ({ name: p.name, version: p.version || "", commands: (p.commands || []).map((c) => c.name) })),
+      skills: (Array.isArray(skills) ? skills : []).map((s) => ({
+        name: s.name,
+        description: s.description || "",
+        source: s.source || "",
+        path: s.path || "",
+        content: s.content || ""
+      })),
+      plugins: serializePlugins(plugins),
+      mcp: serializeMcp(mcp),
+      tasks: serializeTasks(tasks),
       palettes: PALETTES,
       themeNames: THEME_NAMES,
       themeLabels: THEME_LABELS,
@@ -5409,16 +5761,16 @@ data: ${JSON.stringify(data)}
     const pathname = url2.pathname;
     if (req.method === "GET" && !pathname.startsWith("/api/")) {
       const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-      const safePath = path12.normalize(rel).replace(/^(\.\.[/\\])+/, "");
-      const filePath = path12.join(UI_DIR, safePath);
+      const safePath = path13.normalize(rel).replace(/^(\.\.[/\\])+/, "");
+      const filePath = path13.join(UI_DIR, safePath);
       if (!filePath.startsWith(UI_DIR)) {
         res.writeHead(403);
         res.end("Forbidden");
         return;
       }
       try {
-        const ext = path12.extname(filePath).toLowerCase();
-        let body = fs10.readFileSync(filePath);
+        const ext = path13.extname(filePath).toLowerCase();
+        let body = fs11.readFileSync(filePath);
         if (rel === "index.html") {
           const html = body.toString("utf8").replaceAll("__GATITA_TOKEN_VALUE__", sessionToken);
           body = Buffer.from(html, "utf8");
@@ -5536,6 +5888,13 @@ data: ${JSON.stringify({ ok: true })}
       }
       if (req.method === "PATCH" && pathname === "/api/config") {
         const patch = await readJsonBody(req);
+        if (typeof patch.computerUse === "boolean") {
+          if (patch.computerUse && !computer.available) {
+            return sendJson(res, 400, { error: "Computer use is only available on Windows right now." });
+          }
+          config.computerUse = patch.computerUse;
+          computer.enabled = patch.computerUse;
+        }
         if (patch.theme && THEME_NAMES.includes(patch.theme)) config.theme = patch.theme;
         if (typeof patch.animations === "boolean") config.animations = patch.animations;
         if (typeof patch.sounds === "boolean") config.sounds = patch.sounds;
@@ -5557,21 +5916,32 @@ data: ${JSON.stringify({ ok: true })}
             ...config,
             paths: void 0,
             chatTimeoutLabel: formatChatTimeout(config.chatTimeoutSec)
-          }
+          },
+          computerAvailable: Boolean(computer.available)
         });
         return;
       }
       if (req.method === "POST" && pathname === "/api/cwd") {
         const body = await readJsonBody(req);
-        const nextDir = path12.resolve(String(body.cwd || "").trim());
-        if (!fs10.existsSync(nextDir) || !fs10.statSync(nextDir).isDirectory()) {
+        const nextDir = path13.resolve(String(body.cwd || "").trim());
+        if (!fs11.existsSync(nextDir) || !fs11.statSync(nextDir).isDirectory()) {
           return sendJson(res, 400, { error: `Directory not found: ${nextDir}` });
         }
         cwd = nextDir;
         skills = loadSkills({ cwd });
         plugins = await loadPlugins({ cwd, config });
         if (activeChatId) store.updateChat(activeChatId, { cwd });
-        sendJson(res, 200, { cwd, skills: skills.map((s) => ({ name: s.name, description: s.description || "" })) });
+        sendJson(res, 200, {
+          cwd,
+          skills: (Array.isArray(skills) ? skills : []).map((s) => ({
+            name: s.name,
+            description: s.description || "",
+            source: s.source || "",
+            path: s.path || "",
+            content: s.content || ""
+          })),
+          plugins: serializePlugins(plugins)
+        });
         return;
       }
       if (req.method === "POST" && pathname === "/api/chats") {
@@ -5683,15 +6053,141 @@ data: ${JSON.stringify({ ok: true })}
         sendJson(res, 200, { ok: true });
         return;
       }
+      if (req.method === "GET" && pathname === "/api/update/check") {
+        const [desktopUpdate, cliState] = await Promise.all([
+          checkDesktopReleaseUpdate(),
+          checkForUpdate({ force: true }).catch((error) => ({ error: String(error?.message || error) }))
+        ]);
+        const cliNotice = formatUpdateNotice(cliState);
+        const cliUpdate = {
+          available: Boolean(cliNotice),
+          latestVersion: cliState?.latestVersion || null,
+          tarball: cliState?.tarball || null,
+          sha256: cliState?.sha256 || null,
+          size: cliNotice?.size || null,
+          message: cliNotice?.message || null,
+          error: cliState?.error || null
+        };
+        sendJson(res, 200, {
+          currentVersion: DESKTOP_VERSION,
+          cliVersion: CLIENT_VERSION,
+          desktopUpdate,
+          cliUpdate
+        });
+        return;
+      }
+      if (req.method === "POST" && pathname === "/api/update/install") {
+        const body = await readJsonBody(req);
+        if (body.kind === "desktop") {
+          const url3 = String(body.url || "").trim();
+          if (!/^https:\/\//i.test(url3)) {
+            return sendJson(res, 400, { error: "A valid HTTPS download URL is required." });
+          }
+          await openExternalUrl(url3);
+          sendJson(res, 200, { ok: true, opened: true });
+          return;
+        }
+        const state = await checkForUpdate({ force: true });
+        if (!state?.tarball) {
+          return sendJson(res, 400, { error: state?.error || "No CLI update tarball is available." });
+        }
+        const buffer = await downloadUpdate({ tarballUrl: state.tarball });
+        installTarball(buffer, { sha256: state.sha256 });
+        sendJson(res, 200, { ok: true, installed: true, latestVersion: state.latestVersion });
+        return;
+      }
+      if (req.method === "GET" && pathname === "/api/mcp") {
+        sendJson(res, 200, serializeMcp(mcp));
+        return;
+      }
+      if (req.method === "POST" && pathname === "/api/mcp/discover") {
+        const discovered = await discoverMcpServers();
+        sendJson(res, 200, { discovered });
+        return;
+      }
+      if (req.method === "POST" && pathname === "/api/mcp/add") {
+        const body = await readJsonBody(req);
+        const name = String(body.name || "").trim();
+        const scope = body.scope === "project" ? "project" : "global";
+        const entry = body.url ? { url: String(body.url).trim() } : {
+          command: String(body.command || "").trim(),
+          args: Array.isArray(body.args) ? body.args.map(String) : String(body.args || "").trim().split(/\s+/).filter(Boolean)
+        };
+        const added = await mcp.addServer(name, entry, { scope });
+        const state = serializeMcp(mcp);
+        broadcast("mcp_updated", state);
+        sendJson(res, 200, { added, ...state });
+        return;
+      }
+      const mcpDeleteMatch = pathname.match(/^\/api\/mcp\/([^/]+)$/);
+      if (req.method === "DELETE" && mcpDeleteMatch) {
+        const name = decodeURIComponent(mcpDeleteMatch[1]);
+        const removed = mcp.removeServer(name);
+        const state = serializeMcp(mcp);
+        broadcast("mcp_updated", state);
+        sendJson(res, 200, { removed, ...state });
+        return;
+      }
+      if (req.method === "GET" && pathname === "/api/resets") {
+        if (!client.token) return sendJson(res, 401, { error: "Not signed in." });
+        const payload = await client.usageResets({ timeoutMs: 12e3 });
+        sendJson(res, 200, payload);
+        return;
+      }
+      if (req.method === "POST" && pathname === "/api/resets/consume") {
+        if (!client.token) return sendJson(res, 401, { error: "Not signed in." });
+        const result = await client.consumeReset({ timeoutMs: 12e3 });
+        const freshMe = await client.me({ timeoutMs: 12e3 }).catch(() => me);
+        me = freshMe;
+        sendJson(res, 200, { result, me: freshMe });
+        return;
+      }
+      if (req.method === "POST" && pathname === "/api/init") {
+        const target = path13.join(cwd, "AGENTS.md");
+        if (fs11.existsSync(target)) {
+          return sendJson(res, 409, { error: "AGENTS.md already exists in this workspace." });
+        }
+        fs11.writeFileSync(target, projectAgentsTemplate(cwd), "utf8");
+        sendJson(res, 200, { ok: true, path: target });
+        return;
+      }
+      if (req.method === "GET" && pathname === "/api/tasks") {
+        sendJson(res, 200, { tasks: serializeTasks(tasks) });
+        return;
+      }
+      const taskStopMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/stop$/);
+      if (req.method === "POST" && taskStopMatch) {
+        const id = decodeURIComponent(taskStopMatch[1]);
+        tasks.stop(id);
+        sendJson(res, 200, { ok: true, tasks: serializeTasks(tasks) });
+        return;
+      }
+      if (req.method === "POST" && pathname === "/api/plan/dismiss") {
+        pendingPlan = null;
+        broadcast("plan_cleared", {});
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (req.method === "POST" && pathname === "/api/chat/steer") {
+        if (!running) return sendJson(res, 409, { error: "No active turn to steer." });
+        const body = await readJsonBody(req);
+        const text = String(body.text || "").trim();
+        const images = Array.isArray(body.images) ? body.images : [];
+        if (!text && !images.length) return sendJson(res, 400, { error: "Steering message is empty." });
+        steeringQueue.push({ text, images });
+        broadcast("steering_queued", { count: steeringQueue.length });
+        sendJson(res, 200, { ok: true, count: steeringQueue.length });
+        return;
+      }
       if (req.method === "POST" && pathname === "/api/chat/stop") {
         if (activeAbort) {
           activeAbort.abort();
           activeAbort = null;
         }
+        steeringQueue = [];
         for (const [, pending] of pendingApprovals) pending.resolve({ decision: "deny" });
         pendingApprovals.clear();
-        for (const [, pending] of pendingAsks) pending.resolve({ cancelled: true });
-        pendingAsks.clear();
+        activeQuestions.clear();
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -5714,11 +6210,26 @@ data: ${JSON.stringify({ ok: true })}
       const askMatch = pathname.match(/^\/api\/ask\/([^/]+)$/);
       if (req.method === "POST" && askMatch) {
         const id = decodeURIComponent(askMatch[1]);
-        const pending = pendingAsks.get(id);
-        if (!pending) return sendJson(res, 404, { error: "Question expired." });
+        const entry = activeQuestions.get(id);
+        if (!entry) return sendJson(res, 404, { error: "Question expired." });
         const body = await readJsonBody(req);
-        pendingAsks.delete(id);
-        pending.resolve(body);
+        let results;
+        if (Array.isArray(body.results)) {
+          results = body.results;
+        } else if (body.cancelled) {
+          results = entry.questions.map((q) => ({ question: q.question, selectedLabels: [], other: "(cancelled)" }));
+        } else {
+          const answerText = String(body.answer || "").trim();
+          results = entry.questions.map((q) => ({
+            question: q.question,
+            selectedLabels: answerText ? [answerText] : [],
+            other: answerText,
+            text: answerText
+          }));
+        }
+        entry.answered = true;
+        entry.results = results;
+        broadcast("ask_answered", { id });
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -5751,6 +6262,8 @@ data: ${JSON.stringify({ ok: true })}
         activeChatId = freshChat.id;
         activeRunStartedAt = Date.now();
         activeAbort = new AbortController();
+        steeringQueue = [];
+        pendingPlan = null;
         let goalObj = activeGoal ? { status: "active", task: activeGoal } : null;
         const registry = createToolRegistry({
           cwd: freshChat.cwd || cwd,
@@ -5764,12 +6277,36 @@ data: ${JSON.stringify({ ok: true })}
           pluginTools: plugins?.tools || [],
           hooks: plugins?.hooks || [],
           askManager: {
-            ask: (askSpec) => new Promise((resolve) => {
+            ask: async ({ questions = [], timeoutMs = 3e5 }) => {
               const id = randomId("ask");
-              pendingAsks.set(id, { resolve });
-              broadcast("ask_request", { id, chatId: freshChat.id, ...askSpec });
-            }),
-            status: () => ({ status: "answered" })
+              const expiresAt = Date.now() + (Number(timeoutMs) || 3e5);
+              const entry = {
+                id,
+                chatId: freshChat.id,
+                questions,
+                answered: false,
+                timedOut: false,
+                expiresAt,
+                results: []
+              };
+              activeQuestions.set(id, entry);
+              broadcast("ask_request", { id, chatId: freshChat.id, questions, expiresAt });
+              return { questionId: id };
+            },
+            status: (id) => {
+              const entry = activeQuestions.get(String(id || "").trim());
+              if (!entry) return null;
+              if (!entry.answered && Date.now() > entry.expiresAt) {
+                entry.timedOut = true;
+              }
+              return entry;
+            }
+          },
+          planManager: {
+            submit: async ({ plan, questionsAsked = 0 }) => {
+              pendingPlan = { plan, questionsAsked, chatId: freshChat.id };
+              broadcast("plan_ready", pendingPlan);
+            }
           },
           goalManager: {
             get: () => goalObj,
@@ -5804,6 +6341,12 @@ data: ${JSON.stringify({ ok: true })}
               mode,
               goal: goalObj,
               tasks,
+              takeSteering: () => {
+                const items = steeringQueue;
+                steeringQueue = [];
+                if (items.length) broadcast("steering_queued", { count: 0 });
+                return items;
+              },
               signal: activeAbort?.signal,
               approve: async (request) => {
                 if (config.autoApprove?.[request.group]) return true;
@@ -5830,6 +6373,14 @@ data: ${JSON.stringify({ ok: true })}
                   });
                   return;
                 }
+                if (event.type === "tool_result") {
+                  broadcast("tool_result", {
+                    ...event,
+                    chatId: freshChat.id,
+                    images: Array.isArray(event.result?.images) ? event.result.images : []
+                  });
+                  return;
+                }
                 broadcast(event.type, { ...event, chatId: freshChat.id });
               }
             });
@@ -5850,11 +6401,28 @@ data: ${JSON.stringify({ ok: true })}
             running = false;
             activeAbort = null;
             activeRunStartedAt = 0;
+            steeringQueue = [];
             client.me({ timeoutMs: 8e3 }).then((fresh) => {
+              if (closed) return;
               me = fresh;
-              broadcast("run_end", { chatId: freshChat.id, me: fresh, chats: store.listChats({ limit: 100 }), todos: store.listTodos(freshChat.id) });
+              broadcast("run_end", {
+                chatId: freshChat.id,
+                me: fresh,
+                chats: store.listChats({ limit: 100 }),
+                todos: store.listTodos(freshChat.id),
+                pendingPlan
+              });
             }).catch(() => {
-              broadcast("run_end", { chatId: freshChat.id, chats: store.listChats({ limit: 100 }), todos: store.listTodos(freshChat.id) });
+              if (closed) return;
+              try {
+                broadcast("run_end", {
+                  chatId: freshChat.id,
+                  chats: store.listChats({ limit: 100 }),
+                  todos: store.listTodos(freshChat.id),
+                  pendingPlan
+                });
+              } catch {
+              }
             });
           }
         })();
@@ -5884,6 +6452,26 @@ data: ${JSON.stringify({ ok: true })}
   const actualPort = typeof address === "object" && address ? address.port : port;
   const url = `http://${host}:${actualPort}`;
   const close = () => {
+    closed = true;
+    running = false;
+    try {
+      activeAbort?.abort();
+    } catch {
+    }
+    for (const [, pending] of pendingApprovals) {
+      try {
+        pending.resolve({ decision: "deny" });
+      } catch {
+      }
+    }
+    pendingApprovals.clear();
+    activeQuestions.clear();
+    for (const name of [...mcp.clients.keys()]) {
+      try {
+        mcp.closeServer(name);
+      } catch {
+      }
+    }
     for (const res of sseClients) {
       try {
         res.end();
@@ -5913,7 +6501,7 @@ function parseArgs(argv) {
       opts.port = Number(argv[i + 1]) || 0;
       i += 1;
     } else if (arg === "--cwd" && argv[i + 1]) {
-      opts.cwd = path13.resolve(argv[i + 1]);
+      opts.cwd = path14.resolve(argv[i + 1]);
       i += 1;
     }
   }
@@ -5923,7 +6511,7 @@ function existingFile(candidates) {
   for (const file of candidates) {
     if (!file) continue;
     try {
-      if (fs11.existsSync(file)) return file;
+      if (fs12.existsSync(file)) return file;
     } catch {
     }
   }
@@ -5936,13 +6524,13 @@ function findAppRuntime() {
     const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
     const local = process.env.LOCALAPPDATA || "";
     const bin = existingFile([
-      path13.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
-      path13.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
-      path13.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
-      path13.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
-      path13.join(local, "Google", "Chrome", "Application", "chrome.exe"),
-      path13.join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-      path13.join(local, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")
+      path14.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path14.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path14.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+      path14.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+      path14.join(local, "Google", "Chrome", "Application", "chrome.exe"),
+      path14.join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+      path14.join(local, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")
     ]);
     return bin ? { kind: "chromium-app", bin } : { kind: "fallback", bin: "cmd.exe" };
   }
@@ -5965,19 +6553,19 @@ function findAppRuntime() {
     "brave-browser",
     "vivaldi"
   ];
-  const pathDirs = String(process.env.PATH || "").split(path13.delimiter).filter(Boolean);
+  const pathDirs = String(process.env.PATH || "").split(path14.delimiter).filter(Boolean);
   for (const name of linuxBins) {
     for (const dir of pathDirs) {
-      const full = path13.join(dir, name);
+      const full = path14.join(dir, name);
       if (existingFile([full])) return { kind: "chromium-app", bin: full };
     }
   }
   return { kind: "xdg", bin: "xdg-open" };
 }
 function appProfileDir() {
-  const base = process.platform === "win32" ? path13.join(process.env.LOCALAPPDATA || os6.tmpdir(), "GatitaStudioDesktop") : process.platform === "darwin" ? path13.join(os6.homedir(), "Library", "Caches", "GatitaStudioDesktop") : path13.join(process.env.XDG_CACHE_HOME || path13.join(os6.homedir(), ".cache"), "gatita-studio-desktop");
-  const dir = path13.join(base, "profile");
-  fs11.mkdirSync(dir, { recursive: true });
+  const base = process.platform === "win32" ? path14.join(process.env.LOCALAPPDATA || os7.tmpdir(), "GatitaStudioDesktop") : process.platform === "darwin" ? path14.join(os7.homedir(), "Library", "Caches", "GatitaStudioDesktop") : path14.join(process.env.XDG_CACHE_HOME || path14.join(os7.homedir(), ".cache"), "gatita-studio-desktop");
+  const dir = path14.join(base, "profile");
+  fs12.mkdirSync(dir, { recursive: true });
   return dir;
 }
 function openDesktopWindow(url, onExit) {

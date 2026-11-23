@@ -62,7 +62,8 @@
         <div class="quick-meta-strip">
           <button class="meta-chip" id="sidebarTimeoutBtn" title="Cycle Gatita timeout">⏱ 180s</button>
           <button class="meta-chip" id="sidebarThemeBtn" title="Cycle theme">◐ dark</button>
-          <span class="meta-chip static" id="sidebarSkillsCount" title="Loaded skills">0 skills</span>
+          <button class="meta-chip" id="sidebarSkillsBtn" title="Browse installed skills (/skills)">0 skills</button>
+          <button class="meta-chip" id="sidebarMcpBtn" title="Manage MCP servers (/mcp)">0 mcp</button>
         </div>
         <button class="account-trigger" id="accountBtn" title="Account &amp; Sign in">
           <span class="account-avatar" id="accountAvatar">G</span>
@@ -97,6 +98,16 @@
             <span class="live-dot"></span>
             <span id="runningElapsed">0s</span>
           </div>
+          <button class="pill pill-accent hidden" id="updatePill" title="Update available (/update)">
+            <span>↑ Update</span>
+          </button>
+          <button class="pill pill-warn hidden" id="computerPill" title="Computer Use enabled (/computer)">
+            <span>⌖ Computer</span>
+          </button>
+          <button class="pill pill-ghost hidden" id="todosPill" title="Task list">
+            <span class="pill-ico">✓</span>
+            <span id="todosLabel">0/0</span>
+          </button>
           <button class="pill pill-ghost cwd-pill" id="cwdBtn" title="Change workspace folder">
             <span class="pill-ico">⌂</span>
             <span id="cwdLabel">workspace</span>
@@ -136,12 +147,12 @@
       <!-- Conversation Viewport -->
       <main class="transcript" id="transcript" tabindex="0"></main>
 
-      <!-- Pending Approval / Ask Inline Dock -->
-      <div class="approval-dock hidden" id="approvalDock"></div>
-
       <!-- Floating Bottom Composer with Gatita Bottom Fade -->
       <div class="composer-stage" id="composerWrap">
         <div class="composer-inner">
+          <!-- Pending Approval / Ask / Plan Review Dock (anchored directly above composer) -->
+          <div class="approval-dock hidden" id="approvalDock"></div>
+
           <!-- Slash / Skill Autocomplete Popover -->
           <div class="suggest-popover hidden" id="suggestPopover"></div>
 
@@ -189,7 +200,7 @@
               <div class="toolbar-right">
                 <button class="mini-chip hidden" id="copyLastBtn" title="Copy last answer">Copy last</button>
                 <span class="status-whisper" id="statusFlash">ready</span>
-                <span class="status-whisper" id="statusVersion">v1.2.1</span>
+                <span class="status-whisper" id="statusVersion">v1.2.2</span>
               </div>
             </div>
           </div>

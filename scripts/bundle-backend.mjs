@@ -32,5 +32,13 @@ await esbuild.build({
 fs.rmSync(uiDest, { recursive: true, force: true });
 fs.cpSync(uiSrc, uiDest, { recursive: true });
 
+// Copy Windows Computer Use helper right beside backend.mjs so
+// new URL('./win-helper.ps1', import.meta.url) resolves inside the packaged Tauri app.
+const winHelperSrc = path.resolve(desktopDir, '..', 'src', 'computer', 'win-helper.ps1');
+const winHelperDest = path.join(resourcesDir, 'win-helper.ps1');
+if (fs.existsSync(winHelperSrc)) {
+  fs.copyFileSync(winHelperSrc, winHelperDest);
+}
+
 const sizeKb = Math.round(fs.statSync(outFile).size / 1024);
-console.log(`Bundled ${outFile} (${sizeKb} KB) + ui/`);
+console.log(`Bundled ${outFile} (${sizeKb} KB) + ui/ + win-helper.ps1`);

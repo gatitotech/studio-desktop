@@ -1,19 +1,38 @@
 const TOKEN = window.__GATITA_SESSION_TOKEN__ || '';
 
 const SLASH_COMMANDS = [
-  { name: 'settings', desc: 'Open settings (theme, timeout, sounds, animations)' },
+  { name: 'help', desc: 'Show keys and commands' },
+  { name: 'settings', desc: 'Open settings (theme, timeout, computer use, sounds)' },
+  { name: 'computer', desc: 'Toggle desktop control: /computer on, off, status' },
+  { name: 'update', desc: 'Check for and install Gatita Studio updates' },
+  { name: 'mcp', desc: 'MCP servers and tools · /mcp discover scans localhost' },
+  { name: 'skills', desc: 'Browse or inspect installed skills' },
+  { name: 'plugins', desc: 'Show loaded plugins' },
+  { name: 'permissions', desc: 'Toggle which tools need approval' },
   { name: 'model', desc: 'Switch the Gatita model' },
+  { name: 'reasoning', desc: 'Set thinking depth: off, low, max' },
+  { name: 'thinking', desc: 'Show or hide reasoning text by default' },
+  { name: 'details', desc: 'Show or hide completed tool call details' },
+  { name: 'sound', desc: 'Toggle notification sounds' },
   { name: 'timeout', desc: 'Set Gatita timeout: 60s, 180s, 240s, unlimited' },
   { name: 'theme', desc: 'Switch theme: dark, paper, midnight, ember' },
-  { name: 'plan', desc: 'Switch to Plan mode (read-only planning)' },
-  { name: 'build', desc: 'Switch to Build mode' },
-  { name: 'goal', desc: 'Set an active goal: /goal <task> or /goal stop' },
-  { name: 'new', desc: 'Start a new chat' },
-  { name: 'clear', desc: 'Clear current chat history' },
-  { name: 'compact', desc: 'Summarize and compact this conversation' },
-  { name: 'copy', desc: 'Copy the last answer to the clipboard' },
-  { name: 'usage', desc: 'Show token usage and limits' },
+  { name: 'plan', desc: 'Plan mode: read-only planning before edits' },
+  { name: 'build', desc: 'Build mode: edit and run commands' },
+  { name: 'goal', desc: 'Keep working until a goal is complete: /goal <task>, /goal stop' },
+  { name: 'usage', desc: 'Show token usage, limits, and banked resets' },
+  { name: 'reset', desc: 'Use a banked reset to refill your limits' },
+  { name: 'init', desc: 'Create AGENTS.md project notes' },
   { name: 'cwd', desc: 'Change workspace folder' },
+  { name: 'new', desc: 'Start a new chat tab' },
+  { name: 'rename', desc: 'Rename this chat' },
+  { name: 'delete', desc: 'Delete this chat' },
+  { name: 'folders', desc: 'Manage folders' },
+  { name: 'folder', desc: 'Move this chat to a folder' },
+  { name: 'compact', desc: 'Summarize and compact this conversation' },
+  { name: 'clear', desc: 'Clear current chat history' },
+  { name: 'copy', desc: 'Copy the last answer to the clipboard' },
+  { name: 'palette', desc: 'Open quick actions palette (Ctrl+P)' },
+  { name: 'version', desc: 'Show the Gatita Studio version' },
   { name: 'login', desc: 'Sign in or switch Gatita account' },
   { name: 'logout', desc: 'Sign out of Gatita' },
 ];
@@ -22,14 +41,17 @@ const state = {
   authenticated: false,
   online: false,
   savedEmail: '',
-  version: '1.2.0',
+  version: '1.2.2',
+  cliVersion: '1.2.0',
   cwd: '',
+  computerAvailable: false,
   config: {
     theme: 'dark',
     animations: true,
     sounds: true,
     showReasoning: false,
     showWork: false,
+    computerUse: false,
     mode: 'build',
     reasoning: 'off',
     chatTimeoutSec: 180,
@@ -47,6 +69,12 @@ const state = {
   todos: [],
   context: null,
   skills: [],
+  plugins: [],
+  mcp: { servers: [], errors: [] },
+  tasks: [],
+  pendingPlan: null,
+  steeringCount: 0,
+  updateStatus: null,
   themeNames: ['dark', 'paper', 'midnight', 'ember'],
   themeLabels: {},
   timeoutOptions: [
@@ -408,6 +436,26 @@ function renderHeader() {
 
   $('runningPill').classList.toggle('hidden', !state.running);
   $('statusVersion').textContent = `v${state.version}`;
+
+  const hasUpdate = Boolean(state.updateStatus?.desktopUpdate?.available || state.updateStatus?.cliUpdate?.available);
+  const updatePill = $('updatePill');
+  if (updatePill) {
+    updatePill.classList.toggle('hidden', !hasUpdate);
+    if (hasUpdate) {
+      const ver = state.updateStatus?.desktopUpdate?.latestVersion || state.updateStatus?.cliUpdate?.latestVersion || '';
+      updatePill.title = `Update available${ver ? ` (${ver})` : ''}`;
+    }
+  }
+
+  $('computerPill')?.classList.toggle('hidden', !state.config.computerUse);
+
+  const todosPill = $('todosPill');
+  if (todosPill) {
+    const total = state.todos.length;
+    const done = state.todos.filter((t) => t.status === 'completed').length;
+    todosPill.classList.toggle('hidden', total === 0);
+    if (total > 0) $('todosLabel').textContent = `${done}/${total}`;
+  }
 }
 
 function loadSavedTabs() {
@@ -492,7 +540,9 @@ function renderSidebar() {
 
   $('sidebarTimeoutBtn').textContent = `⏱ ${state.config.chatTimeoutLabel || '180s'}`;
   $('sidebarThemeBtn').textContent = `◐ ${state.config.theme || 'dark'}`;
-  $('sidebarSkillsCount').textContent = `${state.skills.length} skill${state.skills.length === 1 ? '' : 's'}`;
+  $('sidebarSkillsBtn').textContent = `${state.skills.length} skill${state.skills.length === 1 ? '' : 's'}`;
+  const mcpCount = state.mcp?.servers?.length || 0;
+  $('sidebarMcpBtn').textContent = `${mcpCount} mcp`;
 }
 
 function renderComposerState() {
@@ -506,13 +556,22 @@ function renderComposerState() {
     topLabel.textContent = 'approval required';
     topLabel.classList.remove('hidden');
   } else if (state.running) {
-    topLabel.textContent = 'working…';
+    topLabel.textContent = state.steeringCount ? `working · ${state.steeringCount} steering queued` : 'working… (type to steer)';
     topLabel.classList.remove('hidden');
   } else if (isPlan) {
     topLabel.textContent = 'plan mode — read-only planning';
     topLabel.classList.remove('hidden');
   } else {
     topLabel.classList.add('hidden');
+  }
+
+  const composerInput = $('composerInput');
+  if (composerInput) {
+    composerInput.placeholder = state.running
+      ? 'Type to steer Gatita mid-task…'
+      : isPlan
+        ? 'Describe what to plan…'
+        : 'Ask anything';
   }
 
   $('modeIcon').textContent = isPlan ? '◇' : '▸';
@@ -579,35 +638,91 @@ function renderApprovalDock() {
 
   if (state.pendingAsk) {
     const ask = state.pendingAsk;
-    const questions = Array.isArray(ask.questions) ? ask.questions : [];
-    const q = questions[0] || { prompt: ask.prompt || 'Gatita has a question:', options: [] };
+    const questions = Array.isArray(ask.questions) && ask.questions.length
+      ? ask.questions
+      : [{ id: 'q1', question: ask.prompt || 'Gatita has a question:', options: [] }];
+    if (!ask._answers) ask._answers = {};
+
     dock.classList.remove('hidden');
     dock.innerHTML = `
       <div class="approval-title">
-        <span>ᓚᘏᗢ gatita asks</span>
+        <span>ᓚᘏᗢ Gatita asks</span>
       </div>
-      <div class="approval-detail">${escapeHtml(q.prompt || q.question || '')}</div>
-      <div class="approval-actions">
-        ${(q.options || []).map((opt) => `
-          <button class="btn btn-primary" data-ask-opt="${escapeHtml(opt.label || opt)}">${escapeHtml(opt.label || opt)}</button>
-        `).join('')}
-        <input class="field-input" id="askOtherInput" placeholder="Or type a custom reply and press Enter…" style="flex:1;min-width:180px;" />
+      ${questions.map((q, qi) => {
+        const qid = q.id || `q${qi}`;
+        const picked = ask._answers[qid]?.selectedLabels || [];
+        return `
+          <div class="ask-question-block" data-qid="${escapeHtml(qid)}">
+            <div class="ask-q-title">${escapeHtml(q.question || q.prompt || '')}</div>
+            <div class="ask-options-grid">
+              ${(q.options || []).map((opt) => {
+                const label = opt.label || String(opt);
+                const isPicked = picked.includes(label);
+                return `<button class="btn ask-opt-btn ${isPicked ? 'picked' : ''}" data-ask-qid="${escapeHtml(qid)}" data-ask-label="${escapeHtml(label)}" data-ask-multi="${q.multiSelect ? '1' : '0'}">
+                  <span>${escapeHtml(label)}</span>
+                  ${opt.description ? `<span class="ask-opt-desc">${escapeHtml(opt.description)}</span>` : ''}
+                </button>`;
+              }).join('')}
+            </div>
+            <input class="field-input ask-other-input" data-ask-other="${escapeHtml(qid)}" placeholder="Or type a custom answer…" value="${escapeHtml(ask._answers[qid]?.other || '')}" style="margin-top:8px;height:34px;font-size:12.5px;" />
+          </div>
+        `;
+      }).join('')}
+      <div class="approval-actions" style="margin-top:10px;justify-content:space-between;">
         <button class="btn btn-danger" data-ask-cancel="1">Cancel</button>
+        <button class="btn btn-primary" data-ask-submit="1">Submit answer${questions.length > 1 ? 's' : ''}</button>
       </div>
     `;
-    const otherInput = $('askOtherInput');
-    if (otherInput) {
-      otherInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && otherInput.value.trim()) {
-          respondAsk({ answer: otherInput.value.trim() });
+    dock.querySelectorAll('.ask-other-input').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const qid = inp.dataset.askOther;
+        ask._answers[qid] = { ...(ask._answers[qid] || {}), other: inp.value };
+      });
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && inp.value.trim()) {
+          submitPendingAsk();
         }
       });
-    }
+    });
+    return;
+  }
+
+  if (state.pendingPlan && !state.running) {
+    dock.classList.remove('hidden');
+    dock.innerHTML = `
+      <div class="approval-title">
+        <span>◇ Plan ready to build</span>
+      </div>
+      <div class="plan-preview-body msg-body">${renderMarkdown(state.pendingPlan.plan || '')}</div>
+      <div class="approval-actions" style="justify-content:flex-end;">
+        <button class="btn" data-plan-dismiss="1">Keep Planning</button>
+        <button class="btn btn-primary" data-plan-approve="1">Approve &amp; Build ↵</button>
+      </div>
+    `;
     return;
   }
 
   dock.classList.add('hidden');
   dock.innerHTML = '';
+}
+
+async function submitPendingAsk() {
+  if (!state.pendingAsk) return;
+  const ask = state.pendingAsk;
+  const questions = Array.isArray(ask.questions) && ask.questions.length
+    ? ask.questions
+    : [{ id: 'q1', question: ask.prompt || 'Question', options: [] }];
+  const results = questions.map((q, qi) => {
+    const qid = q.id || `q${qi}`;
+    const ans = ask._answers?.[qid] || {};
+    return {
+      question: q.question || q.prompt || '',
+      selectedLabels: ans.selectedLabels || [],
+      other: (ans.other || '').trim(),
+      text: (ans.other || '').trim() || (ans.selectedLabels || []).join(', '),
+    };
+  });
+  await respondAsk({ results });
 }
 
 function renderTranscript({ scrollToBottom = false } = {}) {
@@ -718,6 +833,10 @@ function renderTranscript({ scrollToBottom = false } = {}) {
       if (!turn) turn = { chunks: [], copyParts: [], model: '' };
       const ok = !msg.meta?.error;
       const name = msg.toolName || msg.name || 'tool';
+      const imgs = Array.isArray(msg.meta?.images) ? msg.meta.images : [];
+      const shotsHtml = imgs.length
+        ? `<div class="tool-shots">${imgs.map((src) => `<img class="tool-shot-img" src="${escapeHtml(typeof src === 'string' ? src : src?.dataUrl || '')}" data-zoom-img="1" alt="Tool screenshot" />`).join('')}</div>`
+        : '';
       turn.chunks.push(`
         <div class="tool-card ${ok ? 'ok' : 'err'}">
           <div class="tool-head" data-toggle-next="1">
@@ -729,6 +848,7 @@ function renderTranscript({ scrollToBottom = false } = {}) {
             <span class="tool-meta">▾</span>
           </div>
           <div class="tool-output hidden">${escapeHtml(msg.content || '')}</div>
+          ${shotsHtml}
         </div>
       `);
       continue;
@@ -768,6 +888,9 @@ function buildLiveToolsHtml() {
     const cls = t.status === 'done' ? 'ok' : t.status === 'error' ? 'err' : 'running';
     const icon = t.status === 'done' ? '✓' : t.status === 'error' ? '✗' : '◐';
     const iconCls = t.status === 'done' ? 'tool-status-ok' : t.status === 'error' ? 'tool-status-err' : 'tool-status-run';
+    const shotsHtml = Array.isArray(t.images) && t.images.length
+      ? `<div class="tool-shots">${t.images.map((im) => `<img class="tool-shot-img" src="${escapeHtml(typeof im === 'string' ? im : im?.dataUrl || '')}" data-zoom-img="1" alt="Screenshot" />`).join('')}</div>`
+      : '';
     return `<div class="tool-card ${cls}">
       <div class="tool-head" data-toggle-next="1">
         <div class="tool-left">
@@ -778,6 +901,7 @@ function buildLiveToolsHtml() {
         <span class="tool-meta">${t.elapsedMs ? formatDuration(t.elapsedMs) : 'running'}</span>
       </div>
       ${t.output ? `<div class="tool-output hidden">${escapeHtml(t.output)}</div>` : ''}
+      ${shotsHtml}
     </div>`;
   }).join('');
 }
@@ -1049,15 +1173,36 @@ function openSettingsModal() {
         </div>
         ${swToggle(Boolean(c.showWork))}
       </div>
+      <div class="setting-row ${state.computerAvailable ? '' : 'static'}" ${state.computerAvailable ? 'data-toggle-cfg="computerUse"' : ''}>
+        <div>
+          <div class="setting-label">Computer use</div>
+          <div class="setting-detail">${state.computerAvailable ? 'Let Gatita take screenshots, click, and type (approval-gated)' : 'Only available on Windows right now'}</div>
+        </div>
+        ${state.computerAvailable ? swToggle(Boolean(c.computerUse)) : '<span class="badge badge-off">Windows only</span>'}
+      </div>
 
       <div class="modal-divider"></div>
-      <div class="modal-section-label">Safety &amp; Account</div>
+      <div class="modal-section-label">Integrations &amp; Updates</div>
       <div class="setting-row" data-open-sub="permissions">
         <div>
           <div class="setting-label">Tool approvals</div>
           <div class="setting-detail">Choose which actions run automatically</div>
         </div>
         <span class="kbd">Configure →</span>
+      </div>
+      <div class="setting-row" data-open-sub="mcp">
+        <div>
+          <div class="setting-label">MCP servers</div>
+          <div class="setting-detail">${state.mcp?.servers?.length || 0} connected</div>
+        </div>
+        <span class="kbd">Manage →</span>
+      </div>
+      <div class="setting-row" data-open-sub="updates">
+        <div>
+          <div class="setting-label">Updates</div>
+          <div class="setting-detail">Desktop v${escapeHtml(state.version)} · CLI v${escapeHtml(state.cliVersion || '1.2.0')}</div>
+        </div>
+        <span class="kbd">Check</span>
       </div>
       <div class="setting-row" data-open-sub="login">
         <div>
@@ -1087,14 +1232,26 @@ function openSettingsModal() {
         const toggleRow = e.target.closest('[data-toggle-cfg]');
         if (toggleRow) {
           const key = toggleRow.dataset.toggleCfg;
-          if (key === 'mode') await updateConfig({ mode: state.config.mode === 'plan' ? 'build' : 'plan' });
-          else await updateConfig({ [key]: state.config[key] === false ? true : !state.config[key] });
-          openSettingsModal();
+          try {
+            if (key === 'mode') await updateConfig({ mode: state.config.mode === 'plan' ? 'build' : 'plan' });
+            else if (key === 'computerUse') {
+              const next = !state.config.computerUse;
+              await updateConfig({ computerUse: next });
+              showToast(`Computer use ${next ? 'enabled' : 'disabled'}. Every action asks approval.`, next ? 'warning' : 'success');
+            } else {
+              await updateConfig({ [key]: state.config[key] === false ? true : !state.config[key] });
+            }
+            openSettingsModal();
+          } catch (err) {
+            showToast(err.message, 'danger');
+          }
           return;
         }
         const sub = e.target.closest('[data-open-sub]');
         if (sub) {
           if (sub.dataset.openSub === 'permissions') openPermissionsModal();
+          if (sub.dataset.openSub === 'mcp') openMcpModal();
+          if (sub.dataset.openSub === 'updates') openUpdatesModal();
           if (sub.dataset.openSub === 'login') openLoginModal();
         }
       }, { signal });
@@ -1246,17 +1403,20 @@ function openLoginModal(initialMode = 'credentials') {
 
 async function openUsageModal() {
   openModal({
-    title: 'usage & limits',
+    title: 'Usage & Limits',
     subtitle: 'loading…',
-    bodyHtml: '<div class="setting-detail">Fetching current quota…</div>',
+    bodyHtml: '<div class="setting-detail">Fetching quota and banked resets…</div>',
   });
   try {
-    const data = await api('/api/usage');
+    const [data, resetsData] = await Promise.all([
+      api('/api/usage'),
+      api('/api/resets').catch(() => null),
+    ]);
     const windows = data.me?.quota?.windows || [];
     const rows = windows.length
       ? windows.map((w) => {
         const pct = Math.min(100, Math.round(w.percent || 0));
-        return `<div class="setting-row" style="flex-direction:column;align-items:stretch;cursor:default;">
+        return `<div class="setting-row static" style="flex-direction:column;align-items:stretch;">
           <div style="display:flex;justify-content:space-between;">
             <span class="setting-label">${escapeHtml(w.label || w.name || 'Window')}</span>
             <span class="setting-detail">${formatTokens(w.used)} / ${formatTokens(w.limit)} (${pct}%)</span>
@@ -1265,15 +1425,425 @@ async function openUsageModal() {
         </div>`;
       }).join('')
       : '<div class="setting-detail">No active quota windows reported.</div>';
+
+    const banked = Number(resetsData?.banked ?? resetsData?.available ?? data.me?.bankedResets ?? 0);
+    const resetBlock = `
+      <div class="modal-divider"></div>
+      <div class="setting-row static">
+        <div>
+          <div class="setting-label">Banked resets</div>
+          <div class="setting-detail">${banked > 0 ? `${banked} banked reset${banked === 1 ? '' : 's'} available` : 'No banked resets available right now'}</div>
+        </div>
+        ${banked > 0 ? '<button class="btn btn-primary" id="useResetBtn">Refill limits</button>' : '<span class="badge badge-off">0</span>'}
+      </div>
+    `;
+
     openModal({
-      title: 'usage & limits',
+      title: 'Usage & Limits',
       subtitle: data.me?.plan?.displayName || 'Free',
-      bodyHtml: rows,
-      footer: 'esc close',
+      bodyHtml: rows + resetBlock,
+      footer: 'Esc to close',
+      onBind: (body, signal) => {
+        $('useResetBtn')?.addEventListener('click', () => {
+          openConfirmModal({
+            title: 'Use banked reset',
+            message: 'Consume 1 banked reset to refill your current usage limits?',
+            confirmLabel: 'Refill now',
+            onConfirm: async () => {
+              try {
+                const res = await api('/api/resets/consume', { method: 'POST' });
+                if (res.me) state.me = res.me;
+                renderHeader();
+                showToast('Usage limits refilled!');
+                openUsageModal();
+              } catch (err) {
+                showToast(err.message, 'danger');
+              }
+            },
+          });
+        }, { signal });
+      },
     });
   } catch (err) {
-    openModal({ title: 'usage & limits', bodyHtml: `<div class="setting-detail" style="color:var(--danger);">${escapeHtml(err.message)}</div>` });
+    openModal({ title: 'Usage & Limits', bodyHtml: `<div class="setting-detail" style="color:var(--danger);">${escapeHtml(err.message)}</div>` });
   }
+}
+
+function openComputerModal() {
+  const on = Boolean(state.config.computerUse);
+  const avail = Boolean(state.computerAvailable);
+  openModal({
+    title: 'Computer Use',
+    subtitle: avail ? (on ? 'enabled' : 'disabled') : 'Windows only',
+    bodyHtml: `
+      <div class="setting-row ${avail ? '' : 'static'}" id="compToggleRow">
+        <div>
+          <div class="setting-label">Desktop control</div>
+          <div class="setting-detail">${avail ? 'Allow Gatita to take screenshots, move the mouse, click, scroll, and type' : 'Computer use is currently supported on Windows only'}</div>
+        </div>
+        ${avail ? `<span class="switch ${on ? 'on' : ''}"></span>` : '<span class="badge badge-off">Unavailable</span>'}
+      </div>
+      <div class="modal-divider"></div>
+      <div class="setting-row static" style="flex-direction:column;align-items:flex-start;gap:6px;">
+        <div class="setting-label">Safety</div>
+        <div class="setting-detail">Every computer action asks for your explicit approval before executing unless you allow the <code>computer</code> group in Tool Approvals.</div>
+      </div>
+    `,
+    footer: 'Click toggle to enable/disable · Esc to close',
+    onBind: (body, signal) => {
+      if (!avail) return;
+      $('compToggleRow')?.addEventListener('click', async () => {
+        try {
+          const next = !state.config.computerUse;
+          await updateConfig({ computerUse: next });
+          showToast(`Computer use ${next ? 'enabled' : 'disabled'}.`, next ? 'warning' : 'success');
+          openComputerModal();
+        } catch (err) {
+          showToast(err.message, 'danger');
+        }
+      }, { signal });
+    },
+  });
+}
+
+async function openUpdatesModal() {
+  openModal({
+    title: 'Updates',
+    subtitle: `Desktop v${state.version}`,
+    bodyHtml: '<div class="setting-detail" style="padding:8px 4px;">Checking for Desktop and CLI updates…</div>',
+    footer: 'Esc to close',
+  });
+  try {
+    const info = await api('/api/update/check');
+    state.updateStatus = info;
+    renderHeader();
+
+    const desk = info.desktopUpdate || {};
+    const cli = info.cliUpdate || {};
+    openModal({
+      title: 'Updates',
+      subtitle: `Desktop v${info.currentVersion} · CLI v${info.cliVersion}`,
+      bodyHtml: `
+        <div class="modal-section-label">Desktop App</div>
+        <div class="setting-row static">
+          <div>
+            <div class="setting-label">${desk.available ? `Gatita Studio Desktop v${escapeHtml(desk.latestVersion)} available` : `Desktop is up to date (v${escapeHtml(info.currentVersion)})`}</div>
+            <div class="setting-detail">${desk.available ? escapeHtml(desk.assetName || 'Download installer from GitHub Releases') : escapeHtml(desk.error || 'No newer release found on gatitotech/studio-desktop')}</div>
+          </div>
+          ${desk.available ? `<button class="btn btn-primary" id="installDesktopUpdateBtn">Download ↗</button>` : '<span class="badge badge-on">Latest</span>'}
+        </div>
+
+        <div class="modal-divider"></div>
+        <div class="modal-section-label">Gatita Studio CLI</div>
+        <div class="setting-row static">
+          <div>
+            <div class="setting-label">${cli.available ? `CLI v${escapeHtml(cli.latestVersion)} available` : `CLI is up to date (v${escapeHtml(info.cliVersion)})`}</div>
+            <div class="setting-detail">${cli.available ? `Size: ${escapeHtml(cli.size || 'package')} · verifies SHA-256 checksum` : escapeHtml(cli.error || 'Latest CLI version installed')}</div>
+          </div>
+          ${cli.available ? `<button class="btn btn-primary" id="installCliUpdateBtn">Install</button>` : '<span class="badge badge-on">Latest</span>'}
+        </div>
+      `,
+      footer: 'Updates check HTTPS releases cleanly · Esc to close',
+      onBind: (body, signal) => {
+        $('installDesktopUpdateBtn')?.addEventListener('click', async () => {
+          try {
+            await api('/api/update/install', { method: 'POST', body: { kind: 'desktop', url: desk.downloadUrl || desk.releaseUrl } });
+            showToast('Opened installer download in browser.');
+          } catch (err) {
+            showToast(err.message, 'danger');
+          }
+        }, { signal });
+        $('installCliUpdateBtn')?.addEventListener('click', async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          btn.textContent = 'Installing…';
+          try {
+            const res = await api('/api/update/install', { method: 'POST', body: { kind: 'cli' } });
+            showToast(`CLI updated to ${res.latestVersion || 'latest'}. Restart to use.`);
+            openUpdatesModal();
+          } catch (err) {
+            btn.disabled = false;
+            btn.textContent = 'Install';
+            showToast(err.message, 'danger');
+          }
+        }, { signal });
+      },
+    });
+  } catch (err) {
+    openModal({
+      title: 'Updates',
+      bodyHtml: `<div class="setting-detail" style="color:var(--danger);">${escapeHtml(err.message)}</div>`,
+      footer: 'Esc to close',
+    });
+  }
+}
+
+async function openMcpModal({ autoDiscover = false } = {}) {
+  const renderMcp = async (discoveredList = null) => {
+    const data = await api('/api/mcp').catch(() => state.mcp);
+    state.mcp = data;
+    renderSidebar();
+
+    const serversHtml = data.servers?.length
+      ? data.servers.map((srv) => `
+        <div class="setting-row static">
+          <div>
+            <div class="setting-label">${escapeHtml(srv.name)}</div>
+            <div class="setting-detail">${srv.tools?.length || 0} tool${srv.tools?.length === 1 ? '' : 's'} connected</div>
+          </div>
+          <button class="btn btn-danger" style="height:30px;padding:0 12px;font-size:12px;" data-mcp-rm="${escapeHtml(srv.name)}">Remove</button>
+        </div>
+      `).join('')
+      : '<div class="empty-hint">No MCP servers connected yet.</div>';
+
+    const errorsHtml = data.errors?.length
+      ? data.errors.map((e) => `<div class="setting-detail" style="color:var(--danger);padding:4px 12px;">${escapeHtml(e.server)}: ${escapeHtml(e.message)}</div>`).join('')
+      : '';
+
+    const discHtml = Array.isArray(discoveredList)
+      ? `<div class="modal-divider"></div><div class="modal-section-label">Discovered on localhost</div>${
+        discoveredList.length
+          ? discoveredList.map((d, i) => `
+            <div class="setting-row static">
+              <div>
+                <div class="setting-label">${escapeHtml(d.serverName || d.name || d.url || d.command || 'Server')}</div>
+                <div class="setting-detail">${escapeHtml(d.url || d.command || '')}</div>
+              </div>
+              ${d.url ? `<button class="btn" style="height:28px;font-size:12px;" data-mcp-pick="${i}">Connect</button>` : ''}
+            </div>
+          `).join('')
+          : '<div class="empty-hint">No local HTTP MCP servers found.</div>'
+      }`
+      : '';
+
+    openModal({
+      title: 'MCP Servers',
+      subtitle: `${data.servers?.length || 0} connected`,
+      bodyHtml: `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:0 4px 4px;">
+          <span class="modal-section-label" style="padding:0;">Connected</span>
+          <button class="btn" id="mcpDiscoverBtn" style="height:30px;font-size:12px;">Discover localhost</button>
+        </div>
+        ${serversHtml}
+        ${errorsHtml}
+        ${discHtml}
+        <div class="modal-divider"></div>
+        <div class="modal-section-label">Add MCP Server</div>
+        <input class="field-input" id="mcpNameInput" placeholder="Name (e.g. github, postgres)" />
+        <input class="field-input" id="mcpTargetInput" placeholder="HTTP URL (https://…) OR stdio command (e.g. npx -y @modelcontextprotocol/server-github)" />
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+          <button class="btn btn-primary" id="mcpAddBtn">Connect server</button>
+        </div>
+      `,
+      footer: 'Saves to ~/.gatita/mcp.json · Esc to close',
+      onBind: (body, signal) => {
+        $('mcpDiscoverBtn')?.addEventListener('click', async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          btn.textContent = 'Scanning…';
+          try {
+            const res = await api('/api/mcp/discover', { method: 'POST' });
+            const urls = Array.isArray(res.discovered?.urls) ? res.discovered.urls : Array.isArray(res.discovered) ? res.discovered : [];
+            renderMcp(urls);
+          } catch (err) {
+            showToast(err.message, 'danger');
+            renderMcp([]);
+          }
+        }, { signal });
+
+        $('mcpAddBtn')?.addEventListener('click', async (e) => {
+          const name = $('mcpNameInput').value.trim();
+          const target = $('mcpTargetInput').value.trim();
+          if (!name || !target) return showToast('Enter both a name and URL or command.', 'warning');
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          btn.textContent = 'Connecting…';
+          try {
+            const payload = /^https?:\/\//i.test(target)
+              ? { name, url: target }
+              : (() => {
+                const parts = target.split(/\s+/);
+                return { name, command: parts[0], args: parts.slice(1) };
+              })();
+            await api('/api/mcp/add', { method: 'POST', body: payload });
+            showToast(`Connected MCP server "${name}".`);
+            renderMcp();
+          } catch (err) {
+            btn.disabled = false;
+            btn.textContent = 'Connect server';
+            showToast(err.message, 'danger');
+          }
+        }, { signal });
+
+        body.addEventListener('click', async (e) => {
+          const rm = e.target.closest('[data-mcp-rm]');
+          if (rm) {
+            await api(`/api/mcp/${encodeURIComponent(rm.dataset.mcpRm)}`, { method: 'DELETE' });
+            showToast(`Removed ${rm.dataset.mcpRm}.`, 'warning');
+            renderMcp();
+            return;
+          }
+          const pick = e.target.closest('[data-mcp-pick]');
+          if (pick && discoveredList?.[Number(pick.dataset.mcpPick)]) {
+            const d = discoveredList[Number(pick.dataset.mcpPick)];
+            $('mcpNameInput').value = (d.serverName || 'local-mcp').replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 30);
+            $('mcpTargetInput').value = d.url || '';
+          }
+        }, { signal });
+      },
+    });
+  };
+
+  if (autoDiscover) {
+    openModal({ title: 'MCP Servers', subtitle: 'scanning…', bodyHtml: '<div class="setting-detail">Scanning localhost for MCP servers…</div>' });
+    const res = await api('/api/mcp/discover', { method: 'POST' }).catch(() => ({ discovered: { urls: [] } }));
+    const urls = Array.isArray(res.discovered?.urls) ? res.discovered.urls : Array.isArray(res.discovered) ? res.discovered : [];
+    await renderMcp(urls);
+  } else {
+    await renderMcp();
+  }
+}
+
+function openSkillsModal(initialFilter = '') {
+  const renderList = (query = '') => {
+    const q = query.trim().toLowerCase();
+    const list = q
+      ? state.skills.filter((s) => s.name.toLowerCase().includes(q) || (s.description || '').toLowerCase().includes(q))
+      : state.skills;
+    const container = $('skillsList');
+    if (!container) return;
+    container.innerHTML = list.length
+      ? list.map((s) => `
+        <div class="skill-card">
+          <div class="skill-card-head" data-toggle-next="1">
+            <div>
+              <div class="setting-label">@${escapeHtml(s.name)} <span class="badge badge-off" style="margin-left:6px;height:20px;font-size:10.5px;">${escapeHtml(s.source || 'skill')}</span></div>
+              <div class="setting-detail">${escapeHtml(s.description || s.path || '')}</div>
+            </div>
+            <button class="btn" style="height:28px;padding:0 12px;font-size:12px;" data-insert-skill="${escapeHtml(s.name)}">Use</button>
+          </div>
+          <div class="skill-card-body ${list.length === 1 ? '' : 'hidden'}">${escapeHtml(s.content || '(No content)')}</div>
+        </div>
+      `).join('')
+      : '<div class="empty-hint">No matching skills found.</div>';
+  };
+
+  openModal({
+    title: 'Skills',
+    subtitle: `${state.skills.length} loaded`,
+    bodyHtml: `
+      <div class="palette-search-bar">
+        <svg class="palette-search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.5" y2="16.5"/></svg>
+        <input class="palette-input" id="skillSearchInput" placeholder="Filter skills…" value="${escapeHtml(initialFilter)}" autocomplete="off" />
+      </div>
+      <div id="skillsList" style="display:flex;flex-direction:column;gap:8px;"></div>
+    `,
+    footer: 'Click a skill to preview · Use to insert @skill · Esc to close',
+    onBind: (body, signal) => {
+      const inp = $('skillSearchInput');
+      renderList(initialFilter);
+      inp?.addEventListener('input', () => renderList(inp.value), { signal });
+      body.addEventListener('click', (e) => {
+        const useBtn = e.target.closest('[data-insert-skill]');
+        if (useBtn) {
+          e.stopPropagation();
+          const name = useBtn.dataset.insertSkill;
+          closeModal();
+          const comp = $('composerInput');
+          comp.value = `${comp.value}${comp.value && !comp.value.endsWith(' ') ? ' ' : ''}@${name} `;
+          autoResizeComposer();
+          comp.focus();
+          return;
+        }
+        const toggle = e.target.closest('[data-toggle-next]');
+        if (toggle && toggle.nextElementSibling) {
+          toggle.nextElementSibling.classList.toggle('hidden');
+        }
+      }, { signal });
+      setTimeout(() => inp?.focus(), 20);
+    },
+  });
+}
+
+function openPluginsModal() {
+  const html = state.plugins?.length
+    ? state.plugins.map((p) => `
+      <div class="setting-row static" style="flex-direction:column;align-items:flex-start;gap:4px;">
+        <div class="setting-label">${escapeHtml(p.name)} ${p.version ? `<span class="setting-detail">v${escapeHtml(p.version)}</span>` : ''}</div>
+        <div class="setting-detail">${p.tools?.length || 0} tools · ${p.commands?.length || 0} commands</div>
+      </div>
+    `).join('')
+    : '<div class="empty-hint">No plugins loaded in ~/.gatita/plugins or .gatita/plugins.</div>';
+  openModal({
+    title: 'Plugins',
+    subtitle: `${state.plugins?.length || 0} loaded`,
+    bodyHtml: html,
+    footer: 'Esc to close',
+  });
+}
+
+async function openTodosModal() {
+  const bgTasks = await api('/api/tasks').then((r) => r.tasks).catch(() => state.tasks || []);
+  state.tasks = bgTasks;
+  const todosHtml = state.todos?.length
+    ? state.todos.map((t) => {
+      const mark = t.status === 'completed' ? '✓' : t.status === 'in_progress' ? '◐' : '○';
+      return `<div class="todo-item-row ${t.status === 'completed' ? 'completed' : ''}">
+        <span style="color:${t.status === 'completed' ? 'var(--success)' : t.status === 'in_progress' ? 'var(--accent)' : 'var(--muted)'};">${mark}</span>
+        <span style="flex:1;">${escapeHtml(t.content)}</span>
+      </div>`;
+    }).join('')
+    : '<div class="empty-hint">No checklist items in this chat.</div>';
+
+  const bgHtml = bgTasks.length
+    ? `<div class="modal-divider"></div><div class="modal-section-label">Background Tasks</div>` + bgTasks.map((t) => `
+      <div class="setting-row static">
+        <div>
+          <div class="setting-label">${escapeHtml(t.name)} <span class="badge badge-off">${escapeHtml(t.status)}</span></div>
+          <div class="setting-detail">${escapeHtml(t.summary || t.id)}</div>
+        </div>
+        ${t.status === 'running' ? `<button class="btn btn-danger" style="height:28px;font-size:12px;" data-stop-task="${escapeHtml(t.id)}">Stop</button>` : ''}
+      </div>
+    `).join('')
+    : '';
+
+  openModal({
+    title: 'Tasks & Progress',
+    subtitle: `${state.todos.filter((t) => t.status === 'completed').length}/${state.todos.length} done`,
+    bodyHtml: todosHtml + bgHtml,
+    footer: 'Esc to close',
+    onBind: (body, signal) => {
+      body.addEventListener('click', async (e) => {
+        const stopBtn = e.target.closest('[data-stop-task]');
+        if (!stopBtn) return;
+        await api(`/api/tasks/${encodeURIComponent(stopBtn.dataset.stopTask)}/stop`, { method: 'POST' });
+        showToast('Task stopped.', 'warning');
+        openTodosModal();
+      }, { signal });
+    },
+  });
+}
+
+function openHelpModal() {
+  openModal({
+    title: 'Shortcuts & Commands',
+    subtitle: `Gatita Studio v${state.version}`,
+    bodyHtml: `
+      <div class="modal-section-label">Keyboard Shortcuts</div>
+      <div class="setting-row static"><span class="setting-label">Quick Actions Palette</span><span class="kbd">Ctrl P</span></div>
+      <div class="setting-row static"><span class="setting-label">New Chat</span><span class="kbd">Ctrl N</span></div>
+      <div class="setting-row static"><span class="setting-label">Settings</span><span class="kbd">Ctrl ,</span></div>
+      <div class="setting-row static"><span class="setting-label">Switch Model</span><span class="kbd">Ctrl M</span></div>
+      <div class="setting-row static"><span class="setting-label">Toggle Sidebar</span><span class="kbd">Ctrl B</span></div>
+      <div class="setting-row static"><span class="setting-label">Toggle Plan / Build Mode</span><span class="kbd">Shift Tab</span></div>
+      <div class="modal-divider"></div>
+      <div class="modal-section-label">Slash Commands</div>
+      <div class="setting-detail" style="padding:4px 12px;line-height:1.7;">
+        <code>/computer</code> · <code>/update</code> · <code>/mcp</code> · <code>/skills</code> · <code>/plugins</code> · <code>/permissions</code> · <code>/reset</code> · <code>/init</code> · <code>/plan</code> · <code>/build</code> · <code>/goal</code> · <code>/timeout</code> · <code>/theme</code> · <code>/compact</code>
+      </div>
+    `,
+    footer: 'Esc to close',
+  });
 }
 
 function openWorkspaceModal() {
@@ -1312,13 +1882,20 @@ function openPaletteModal() {
   const allItems = [
     { tab: 'quick', ico: '+', label: 'New chat', hint: 'Ctrl N', run: () => createNewChat() },
     { tab: 'quick', ico: '◆', label: 'Switch model', hint: 'Ctrl M', run: () => openModelsModal() },
-    { tab: 'quick', ico: '⚙', label: 'Open settings', hint: 'Ctrl ,', run: () => openSettingsModal() },
+    { tab: 'quick', ico: '⚙', label: 'Settings', hint: 'Ctrl ,', run: () => openSettingsModal() },
     { tab: 'quick', ico: '◇', label: state.config.mode === 'plan' ? 'Switch to Build mode' : 'Switch to Plan mode', hint: 'Shift Tab', run: () => togglePlanMode() },
-    { tab: 'quick', ico: '⏱', label: `Timeout (${state.config.chatTimeoutLabel || '180s'})`, hint: 'Cycle', run: () => cycleTimeout() },
-    { tab: 'quick', ico: '⌂', label: 'Change workspace folder', hint: '', run: () => openWorkspaceModal() },
-    { tab: 'workspace', ico: '⇳', label: 'Compact conversation', hint: '', run: () => compactChat() },
-    { tab: 'workspace', ico: '◔', label: 'Usage & limits', hint: '', run: () => openUsageModal() },
-    { tab: 'workspace', ico: '●', label: state.authenticated ? 'Account settings' : 'Sign in', hint: '', run: () => openLoginModal() },
+    { tab: 'quick', ico: '⌖', label: `Computer use (${state.config.computerUse ? 'on' : 'off'})`, hint: '/computer', run: () => openComputerModal() },
+    { tab: 'quick', ico: '⏱', label: `Timeout (${state.config.chatTimeoutLabel || '180s'})`, hint: '/timeout', run: () => cycleTimeout() },
+    { tab: 'workspace', ico: '⌂', label: 'Change workspace folder', hint: '/cwd', run: () => openWorkspaceModal() },
+    { tab: 'workspace', ico: '🔌', label: `MCP servers (${state.mcp?.servers?.length || 0})`, hint: '/mcp', run: () => openMcpModal() },
+    { tab: 'workspace', ico: '✦', label: `Browse skills (${state.skills.length})`, hint: '/skills', run: () => openSkillsModal() },
+    { tab: 'workspace', ico: '◈', label: `Plugins (${state.plugins?.length || 0})`, hint: '/plugins', run: () => openPluginsModal() },
+    { tab: 'workspace', ico: '✓', label: 'Tasks & progress', hint: '', run: () => openTodosModal() },
+    { tab: 'workspace', ico: '📝', label: 'Create AGENTS.md', hint: '/init', run: () => handleSlashCommand('/init') },
+    { tab: 'workspace', ico: '⇳', label: 'Compact conversation', hint: '/compact', run: () => compactChat() },
+    { tab: 'workspace', ico: '◔', label: 'Usage, limits & resets', hint: '/usage', run: () => openUsageModal() },
+    { tab: 'workspace', ico: '↑', label: 'Check for updates', hint: '/update', run: () => openUpdatesModal() },
+    { tab: 'workspace', ico: '●', label: state.authenticated ? 'Account settings' : 'Sign in', hint: '/login', run: () => openLoginModal() },
     ...state.themeNames.map((t) => ({
       tab: 'appearance',
       ico: '◐',
@@ -1629,16 +2206,142 @@ async function handleSlashCommand(raw) {
   const parts = raw.slice(1).trim().split(/\s+/);
   const cmd = (parts[0] || '').toLowerCase();
   const arg = parts.slice(1).join(' ').trim();
+  const argLower = arg.toLowerCase();
 
   switch (cmd) {
-    case 'settings': openSettingsModal(); return true;
-    case 'model': openModelsModal(); return true;
-    case 'usage': openUsageModal(); return true;
-    case 'login': openLoginModal(); return true;
+    case 'help':
+    case '?': openHelpModal(); return true;
+    case 'settings':
+    case 'options':
+    case 'config': openSettingsModal(); return true;
+    case 'palette':
+    case 'cmd': openPaletteModal(); return true;
+    case 'model':
+    case 'm': openModelsModal(); return true;
+    case 'permissions': openPermissionsModal(); return true;
+    case 'usage':
+    case 'reset': openUsageModal(); return true;
+    case 'login':
+    case 'account': openLoginModal(argLower === 'key' ? 'token' : 'credentials'); return true;
     case 'cwd': openWorkspaceModal(); return true;
-    case 'new': await createNewChat(); return true;
-    case 'plan': await updateConfig({ mode: 'plan' }); showToast('Plan mode on.'); return true;
-    case 'build': await updateConfig({ mode: 'build' }); showToast('Build mode on.'); return true;
+    case 'new':
+    case 'n': await createNewChat(); return true;
+    case 'delete':
+      if (state.activeChatId) await deleteChat(state.activeChatId);
+      return true;
+    case 'rename':
+      if (state.activeChatId) {
+        if (arg) {
+          const res = await api(`/api/chats/${encodeURIComponent(state.activeChatId)}`, { method: 'PATCH', body: { title: arg } });
+          state.chats = res.chats || state.chats;
+          renderTabs();
+          renderSidebar();
+          showToast('Chat renamed.');
+        } else {
+          renameChatPrompt(state.activeChatId);
+        }
+      }
+      return true;
+    case 'folders':
+      $('newFolderBtn')?.click();
+      return true;
+    case 'folder': {
+      if (!arg) { $('newFolderBtn')?.click(); return true; }
+      const folder = state.folders.find((f) => f.name.toLowerCase().includes(argLower));
+      if (!folder) { showToast(`No folder named "${arg}".`, 'warning'); return true; }
+      if (state.activeChatId) {
+        await api(`/api/chats/${encodeURIComponent(state.activeChatId)}`, { method: 'PATCH', body: { folderId: folder.id } });
+        await refreshBootstrap();
+        showToast(`Moved to ${folder.name}.`);
+      }
+      return true;
+    }
+    case 'plan':
+    case 'p':
+      await updateConfig({ mode: 'plan' });
+      showToast('Plan mode enabled.');
+      if (arg) await sendPrompt(arg);
+      return true;
+    case 'build':
+    case 'b':
+      await updateConfig({ mode: 'build' });
+      showToast('Build mode enabled.');
+      if (arg) await sendPrompt(arg);
+      return true;
+    case 'reasoning':
+    case 'think': {
+      const aliases = { brief: 'low', short: 'low', deep: 'max', extensive: 'max', none: 'off', true: 'low' };
+      const val = aliases[argLower] || argLower;
+      if (!val) { await cycleReasoning(); return true; }
+      await updateConfig({ reasoning: val });
+      if (state.activeChatId) {
+        await api(`/api/chats/${encodeURIComponent(state.activeChatId)}`, { method: 'PATCH', body: { reasoning: val } });
+        await refreshBootstrap();
+      }
+      showToast(`Reasoning: ${val}.`);
+      return true;
+    }
+    case 'thinking': {
+      const next = argLower === 'on' ? true : argLower === 'off' ? false : !state.config.showReasoning;
+      await updateConfig({ showReasoning: next });
+      showToast(`Thinking blocks ${next ? 'expanded' : 'collapsed'}.`);
+      return true;
+    }
+    case 'details': {
+      const next = argLower === 'on' ? true : argLower === 'off' ? false : !state.config.showWork;
+      await updateConfig({ showWork: next });
+      showToast(`Tool call details ${next ? 'shown' : 'hidden'}.`);
+      return true;
+    }
+    case 'sound': {
+      const next = argLower === 'on' ? true : argLower === 'off' ? false : state.config.sounds === false;
+      await updateConfig({ sounds: next });
+      showToast(`Sounds ${next ? 'on' : 'off'}.`);
+      return true;
+    }
+    case 'computer': {
+      if (!argLower || argLower === 'status') {
+        openComputerModal();
+        return true;
+      }
+      if (argLower !== 'on' && argLower !== 'off') {
+        showToast('Use /computer on, /computer off, or /computer status.', 'warning');
+        return true;
+      }
+      try {
+        const enable = argLower === 'on';
+        await updateConfig({ computerUse: enable });
+        showToast(`Computer use ${enable ? 'enabled' : 'disabled'}.`, enable ? 'warning' : 'success');
+      } catch (err) {
+        showToast(err.message, 'danger');
+      }
+      return true;
+    }
+    case 'update':
+      await openUpdatesModal();
+      return true;
+    case 'mcp':
+      await openMcpModal({ autoDiscover: argLower === 'discover' });
+      return true;
+    case 'skills':
+      openSkillsModal(arg);
+      return true;
+    case 'plugins':
+      openPluginsModal();
+      return true;
+    case 'init': {
+      try {
+        await api('/api/init', { method: 'POST' });
+        showToast('Created AGENTS.md in workspace.');
+      } catch (err) {
+        showToast(err.message, 'warning');
+      }
+      return true;
+    }
+    case 'version':
+    case 'v':
+      showToast(`Gatita Studio Desktop v${state.version} (CLI v${state.cliVersion || '1.2.0'})`);
+      return true;
     case 'compact': await compactChat(); return true;
     case 'clear':
       if (state.activeChatId) {
@@ -1654,9 +2357,9 @@ async function handleSlashCommand(raw) {
       return true;
     }
     case 'theme':
-      if (arg && state.themeNames.includes(arg)) {
-        await updateConfig({ theme: arg });
-        showToast(`Theme: ${arg}.`);
+      if (arg && state.themeNames.includes(argLower)) {
+        await updateConfig({ theme: argLower });
+        showToast(`Theme: ${argLower}.`);
       } else {
         await cycleTheme();
       }
@@ -1664,17 +2367,17 @@ async function handleSlashCommand(raw) {
     case 'timeout': {
       if (!arg) { await cycleTimeout(); return true; }
       const map = { '60': 60, '60s': 60, '180': 180, '180s': 180, '240': 240, '240s': 240, '0': 0, unlimited: 0, off: 0, none: 0 };
-      if (map[arg.toLowerCase()] === undefined) {
+      if (map[argLower] === undefined) {
         showToast('Choose: 60s, 180s, 240s, or unlimited.', 'warning');
         return true;
       }
-      const sec = map[arg.toLowerCase()];
+      const sec = map[argLower];
       await updateConfig({ chatTimeoutSec: sec });
       showToast(`Gatita timeout: ${sec === 0 ? 'unlimited' : `${sec}s`}.`);
       return true;
     }
     case 'goal':
-      if (!arg || arg.toLowerCase() === 'stop' || arg.toLowerCase() === 'clear') {
+      if (!arg || ['stop', 'clear', 'off', 'cancel'].includes(argLower)) {
         state.activeGoal = '';
         renderComposerState();
         showToast('Goal cleared.');
@@ -1880,6 +2583,8 @@ function connectEvents() {
       tool.status = isErr ? 'error' : 'done';
       tool.elapsedMs = ev.durationMs || (Date.now() - (tool.startedAt || Date.now()));
       tool.output = typeof ev.result === 'string' ? ev.result : (ev.result?.output || ev.output || '');
+      const imgs = Array.isArray(ev.images) && ev.images.length ? ev.images : (Array.isArray(ev.result?.images) ? ev.result.images : []);
+      if (imgs.length) tool.images = imgs;
     }
     updateLiveTools();
   };
@@ -1892,6 +2597,33 @@ function connectEvents() {
       state.stream.reasoning = '';
       renderTranscript({ scrollToBottom: true });
     }
+  });
+  on('todos', (ev) => {
+    if (Array.isArray(ev.todos)) {
+      state.todos = ev.todos;
+      renderHeader();
+    }
+  });
+  on('mcp_updated', (ev) => {
+    state.mcp = ev;
+    renderSidebar();
+  });
+  on('plan_ready', (ev) => {
+    state.pendingPlan = ev;
+    playSoftChime(false);
+    renderApprovalDock();
+  });
+  on('plan_cleared', () => {
+    state.pendingPlan = null;
+    renderApprovalDock();
+  });
+  on('steering_queued', (ev) => {
+    state.steeringCount = Number(ev.count) || 0;
+    renderComposerState();
+  });
+  on('ask_answered', () => {
+    state.pendingAsk = null;
+    renderApprovalDock();
   });
   on('approval_request', (ev) => {
     state.pendingApproval = ev;
@@ -1912,10 +2644,12 @@ function connectEvents() {
     showToast(ev.message || 'Gatita encountered an error.', 'danger');
     setFlash(ev.message || 'error');
   });
-  on('run_end', async () => {
+  on('run_end', async (ev) => {
     state.running = false;
     state.pendingApproval = null;
     state.pendingAsk = null;
+    state.steeringCount = 0;
+    if (ev?.pendingPlan !== undefined) state.pendingPlan = ev.pendingPlan;
     state.stream = { text: '', reasoning: '', tools: [] };
     stopElapsedTimer();
     playSoftChime(true);
@@ -1938,6 +2672,11 @@ function bindEvents() {
   $('paletteBtn').addEventListener('click', openPaletteModal);
   $('sidebarTimeoutBtn').addEventListener('click', cycleTimeout);
   $('sidebarThemeBtn').addEventListener('click', cycleTheme);
+  $('sidebarSkillsBtn')?.addEventListener('click', () => openSkillsModal());
+  $('sidebarMcpBtn')?.addEventListener('click', () => openMcpModal());
+  $('updatePill')?.addEventListener('click', openUpdatesModal);
+  $('computerPill')?.addEventListener('click', openComputerModal);
+  $('todosPill')?.addEventListener('click', openTodosModal);
   $('modeToggleBtn').addEventListener('click', togglePlanMode);
   $('reasoningBtn').addEventListener('click', cycleReasoning);
   $('contextBtn').addEventListener('click', compactChat);
@@ -2017,6 +2756,15 @@ function bindEvents() {
       copyText(decodeURIComponent(copyBtn.dataset.copy));
       return;
     }
+    const zoomImg = e.target.closest('[data-zoom-img]');
+    if (zoomImg) {
+      openModal({
+        title: 'Screenshot',
+        bodyHtml: `<img src="${escapeHtml(zoomImg.getAttribute('src') || '')}" style="width:100%;border-radius:10px;border:1px solid var(--line);" alt="Screenshot" />`,
+        footer: 'Esc to close',
+      });
+      return;
+    }
     const toggle = e.target.closest('[data-toggle-next]');
     if (toggle && toggle.nextElementSibling) {
       toggle.nextElementSibling.classList.toggle('hidden');
@@ -2031,12 +2779,51 @@ function bindEvents() {
     }
   });
 
-  $('approvalDock').addEventListener('click', (e) => {
+  $('approvalDock').addEventListener('click', async (e) => {
     const apr = e.target.closest('[data-approve]');
     if (apr) { respondApproval(apr.dataset.approve); return; }
-    const askOpt = e.target.closest('[data-ask-opt]');
-    if (askOpt) { respondAsk({ answer: askOpt.dataset.askOpt }); return; }
-    if (e.target.closest('[data-ask-cancel]')) respondAsk({ cancelled: true });
+
+    const askOpt = e.target.closest('[data-ask-qid]');
+    if (askOpt && state.pendingAsk) {
+      const qid = askOpt.dataset.askQid;
+      const label = askOpt.dataset.askLabel;
+      const multi = askOpt.dataset.askMulti === '1';
+      if (!state.pendingAsk._answers) state.pendingAsk._answers = {};
+      const cur = state.pendingAsk._answers[qid]?.selectedLabels || [];
+      const next = multi
+        ? (cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label])
+        : [label];
+      state.pendingAsk._answers[qid] = { ...(state.pendingAsk._answers[qid] || {}), selectedLabels: next };
+      if (!multi && (state.pendingAsk.questions?.length || 1) === 1) {
+        await submitPendingAsk();
+      } else {
+        renderApprovalDock();
+      }
+      return;
+    }
+
+    if (e.target.closest('[data-ask-submit]')) {
+      await submitPendingAsk();
+      return;
+    }
+    if (e.target.closest('[data-ask-cancel]')) {
+      await respondAsk({ cancelled: true });
+      return;
+    }
+    if (e.target.closest('[data-plan-dismiss]')) {
+      state.pendingPlan = null;
+      renderApprovalDock();
+      await api('/api/plan/dismiss', { method: 'POST' });
+      return;
+    }
+    if (e.target.closest('[data-plan-approve]')) {
+      const planText = state.pendingPlan?.plan || '';
+      state.pendingPlan = null;
+      renderApprovalDock();
+      await api('/api/plan/dismiss', { method: 'POST' });
+      await updateConfig({ mode: 'build' });
+      await sendPrompt(`Build the approved plan:\n\n${planText}`);
+    }
   });
 
   $('attachmentsStrip').addEventListener('click', (e) => {
@@ -2085,7 +2872,20 @@ function bindEvents() {
     }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (state.running) return;
+      if (state.running) {
+        const steerText = composer.value.trim();
+        if (!steerText) return;
+        composer.value = '';
+        autoResizeComposer();
+        api('/api/chat/steer', { method: 'POST', body: { text: steerText } })
+          .then((res) => {
+            state.steeringCount = res.count || state.steeringCount + 1;
+            renderComposerState();
+            showToast('Queued steering message.');
+          })
+          .catch((err) => showToast(err.message, 'danger'));
+        return;
+      }
       sendPrompt();
     }
   });
@@ -2337,6 +3137,15 @@ async function init() {
   try {
     await refreshBootstrap();
     if (!state.authenticated) openLoginModal();
+    setTimeout(async () => {
+      try {
+        const info = await api('/api/update/check');
+        state.updateStatus = info;
+        renderHeader();
+      } catch {
+        // Silent background update check.
+      }
+    }, 2000);
   } catch (err) {
     showToast(`Failed to connect: ${err.message}`, 'danger');
   }
