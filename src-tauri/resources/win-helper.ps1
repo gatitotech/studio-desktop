@@ -438,7 +438,7 @@ function Invoke-Screenshot($shot) {
   if ($drawGrid -or $showCursor) {
     $g = [System.Drawing.Graphics]::FromImage($bitmap)
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $g.TextRenderingHint = [System.Drawing.Drawing2D.TextRenderingHint]::ClearTypeGridFit
+    $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
 
     $w = [float]$bitmap.Width
     $h = [float]$bitmap.Height
