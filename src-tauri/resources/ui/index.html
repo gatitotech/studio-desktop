@@ -12,8 +12,8 @@
     <!-- Left Sidebar (matches gatita.tech #0c0c0c sidebar) -->
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-top">
-        <div class="brand-row">
-          <div class="brand-lockup" id="brandLockup">
+        <div class="brand-row" data-tauri-drag-region>
+          <div class="brand-lockup" id="brandLockup" data-tauri-drag-region>
             <span class="brand-mark" id="headerCat" aria-hidden="true">
               <img class="gatita-logo-img" src="/logo.png" alt="Gatita" width="24" height="24" />
             </span>
@@ -82,16 +82,18 @@
     <!-- Right Main Stage -->
     <div class="stage">
       <!-- Translucent Custom Titlebar / Top Bar (draggable in frameless desktop mode) -->
-      <header class="page-topbar" id="topHeader">
-        <div class="topbar-left">
+      <header class="page-topbar" id="topHeader" data-tauri-drag-region>
+        <div class="topbar-left" data-tauri-drag-region>
           <button class="icon-btn" id="sidebarToggle" title="Toggle sidebar (Ctrl+B)" aria-label="Toggle sidebar">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
           </button>
 
           <!-- Open Chat Tabs (closing a tab never deletes the chat) -->
-          <div class="tabs-scroll" id="tabsList"></div>
+          <div class="tabs-scroll" id="tabsList" data-tauri-drag-region></div>
           <button class="icon-btn tab-add-btn" id="newChatTabBtn" title="New chat tab (Ctrl+N)">+</button>
         </div>
+
+        <div class="topbar-drag-spacer" data-tauri-drag-region></div>
 
         <div class="topbar-right">
           <div class="pill pill-accent running-pill hidden" id="runningPill">
@@ -124,6 +126,9 @@
           <!-- Custom Native Window Controls (shown automatically in frameless Tauri window) -->
           <div class="window-controls hidden" id="windowControls">
             <span class="win-sep"></span>
+            <button class="win-btn" id="winFullscreenBtn" title="Fullscreen (F11)" aria-label="Toggle fullscreen">
+              <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="4.5 2 2 2 2 4.5"/><polyline points="7.5 2 10 2 10 4.5"/><polyline points="4.5 10 2 10 2 7.5"/><polyline points="7.5 10 10 10 10 7.5"/></svg>
+            </button>
             <button class="win-btn" id="winMinBtn" title="Minimize" aria-label="Minimize">
               <svg viewBox="0 0 12 12" width="11" height="11"><line x1="2" y1="6" x2="10" y2="6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
             </button>
@@ -200,7 +205,7 @@
               <div class="toolbar-right">
                 <button class="mini-chip hidden" id="copyLastBtn" title="Copy last answer">Copy last</button>
                 <span class="status-whisper" id="statusFlash">ready</span>
-                <span class="status-whisper" id="statusVersion">v1.2.3</span>
+                <span class="status-whisper" id="statusVersion">v1.3.0</span>
               </div>
             </div>
           </div>
@@ -229,6 +234,18 @@
 
   <!-- Toast Stack -->
   <div class="toast-stack" id="toastStack"></div>
+
+  <!-- Edge & Corner Resize Handles (undecorated Linux/Windows Tauri mode) -->
+  <div class="window-resize-handles hidden" id="windowResizeHandles" aria-hidden="true">
+    <div class="resize-handle resize-n" data-resize="North"></div>
+    <div class="resize-handle resize-s" data-resize="South"></div>
+    <div class="resize-handle resize-e" data-resize="East"></div>
+    <div class="resize-handle resize-w" data-resize="West"></div>
+    <div class="resize-handle resize-nw" data-resize="NorthWest"></div>
+    <div class="resize-handle resize-ne" data-resize="NorthEast"></div>
+    <div class="resize-handle resize-sw" data-resize="SouthWest"></div>
+    <div class="resize-handle resize-se" data-resize="SouthEast"></div>
+  </div>
 
   <script>
     window.__GATITA_SESSION_TOKEN__ = '__GATITA_TOKEN_VALUE__';

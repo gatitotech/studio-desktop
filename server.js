@@ -37,7 +37,7 @@ import { PALETTES, THEME_NAMES, THEME_LABELS, GLYPHS } from '../src/cli/theme.js
 import { CLIENT_VERSION, USER_AGENT } from '../src/shared/protocol.js';
 import { basenameForDisplay, randomId } from '../src/shared/util.js';
 
-const DESKTOP_VERSION = '1.2.3';
+const DESKTOP_VERSION = CLIENT_VERSION;
 const DESKTOP_RELEASE_API = 'https://api.github.com/repos/gatitotech/studio-desktop/releases/latest';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -561,7 +561,7 @@ export async function createDesktopServer({
         const patch = await readJsonBody(req);
         if (typeof patch.computerUse === 'boolean') {
           if (patch.computerUse && !computer.available) {
-            return sendJson(res, 400, { error: 'Computer use is only available on Windows right now.' });
+            return sendJson(res, 400, { error: 'Computer use is not available on this platform (helper missing).' });
           }
           config.computerUse = patch.computerUse;
           computer.enabled = patch.computerUse;

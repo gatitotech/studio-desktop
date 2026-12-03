@@ -3,7 +3,10 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use tauri::{Manager, RunEvent};
+use tauri::{Manager, ResizeDirection, RunEvent, WebviewUrl, WebviewWindowBuilder};
+
+#[cfg(target_os = "macos")]
+use tauri::TitleBarStyle;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -56,6 +59,18 @@ fn find_node_binary() -> PathBuf {
         for candidate in [
             "/opt/homebrew/bin/node",
             "/usr/local/bin/node",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.exists() {
+                return p;
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for candidate in [
+            "/usr/local/bin/node",
+            "/usr/bin/node",
         ] {
             let p = PathBuf::from(candidate);
             if p.exists() {
@@ -123,8 +138,38 @@ fn spawn_backend(script: PathBuf) -> Result<(Child, String), String> {
 }
 
 #[tauri::command]
+fn get_window_platform() -> serde_json::Value {
+    serde_json::json!({
+        "os": std::env::consts::OS,
+        "decorated": cfg!(target_os = "macos"),
+    })
+}
+
+#[tauri::command]
 fn drag_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.is_fullscreen().unwrap_or(false) {
+        return Ok(());
+    }
     window.start_dragging().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn start_resize_window(window: tauri::WebviewWindow, direction: String) -> Result<(), String> {
+    if window.is_fullscreen().unwrap_or(false) {
+        return Ok(());
+    }
+    let dir = match direction.as_str() {
+        "North" => ResizeDirection::North,
+        "South" => ResizeDirection::South,
+        "East" => ResizeDirection::East,
+        "West" => ResizeDirection::West,
+        "NorthEast" => ResizeDirection::NorthEast,
+        "NorthWest" => ResizeDirection::NorthWest,
+        "SouthEast" => ResizeDirection::SouthEast,
+        "SouthWest" => ResizeDirection::SouthWest,
+        _ => return Err(format!("Unknown resize direction: {direction}")),
+    };
+    window.start_resize_dragging(dir).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -134,11 +179,29 @@ fn minimize_window(window: tauri::WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 fn toggle_maximize_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.is_fullscreen().unwrap_or(false) {
+        return window.set_fullscreen(false).map_err(|e| e.to_string());
+    }
     if window.is_maximized().unwrap_or(false) {
         window.unmaximize().map_err(|e| e.to_string())
     } else {
         window.maximize().map_err(|e| e.to_string())
     }
+}
+
+#[tauri::command]
+fn toggle_fullscreen_window(window: tauri::WebviewWindow) -> Result<bool, String> {
+    let next = !window.is_fullscreen().unwrap_or(false);
+    window.set_fullscreen(next).map_err(|e| e.to_string())?;
+    Ok(next)
+}
+
+#[tauri::command]
+fn get_window_state(window: tauri::WebviewWindow) -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({
+        "maximized": window.is_maximized().unwrap_or(false),
+        "fullscreen": window.is_fullscreen().unwrap_or(false),
+    }))
 }
 
 #[tauri::command]
@@ -151,12 +214,44 @@ pub fn run() {
     tauri::Builder::default()
         .manage(BackendState(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
+            get_window_platform,
             drag_window,
+            start_resize_window,
             minimize_window,
             toggle_maximize_window,
+            toggle_fullscreen_window,
+            get_window_state,
             close_window
         ])
         .setup(|app| {
+            let mut builder = WebviewWindowBuilder::new(
+                app,
+                "main",
+                WebviewUrl::App("index.html".into()),
+            )
+            .title("Gatita Studio")
+            .inner_size(1280.0, 820.0)
+            .min_inner_size(680.0, 500.0)
+            .center()
+            .resizable(true)
+            .shadow(true)
+            .background_color(tauri::window::Color(0, 0, 0, 255));
+
+            #[cfg(target_os = "macos")]
+            {
+                builder = builder
+                    .decorations(true)
+                    .title_bar_style(TitleBarStyle::Overlay)
+                    .hidden_title(true);
+            }
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                builder = builder.decorations(false);
+            }
+
+            let window = builder.build()?;
+
             let script = resolve_backend_script(app);
             match spawn_backend(script) {
                 Ok((child, url)) => {
@@ -165,24 +260,20 @@ pub fn run() {
                             *guard = Some(child);
                         }
                     }
-                    if let Some(window) = app.get_webview_window("main") {
-                        if let Ok(parsed) = url.parse() {
-                            let _ = window.navigate(parsed);
-                        }
+                    if let Ok(parsed) = url.parse() {
+                        let _ = window.navigate(parsed);
                     }
                 }
                 Err(err) => {
                     log_startup_error(&err);
-                    if let Some(window) = app.get_webview_window("main") {
-                        let escaped = err
-                            .replace('\\', "\\\\")
-                            .replace('`', "\\`")
-                            .replace('$', "\\$");
-                        let _ = window.eval(&format!(
-                            "document.body.innerHTML = `<div style='padding:32px;font-family:monospace;color:#ff6b6b;background:#000;height:100vh'><h2>Gatita Studio failed to start</h2><pre style='white-space:pre-wrap;color:#ececec;margin-top:12px'>{}</pre><p style='color:#8a8a8a;margin-top:16px'>Make sure Node.js >= 24 is installed.</p></div>`;",
-                            escaped
-                        ));
-                    }
+                    let escaped = err
+                        .replace('\\', "\\\\")
+                        .replace('`', "\\`")
+                        .replace('$', "\\$");
+                    let _ = window.eval(&format!(
+                        "document.body.innerHTML = `<div style='padding:32px;font-family:monospace;color:#ff6b6b;background:#000;height:100vh'><h2>Gatita Studio failed to start</h2><pre style='white-space:pre-wrap;color:#ececec;margin-top:12px'>{}</pre><p style='color:#8a8a8a;margin-top:16px'>Make sure Node.js >= 24 is installed.</p></div>`;",
+                        escaped
+                    ));
                 }
             }
             Ok(())

@@ -308,6 +308,13 @@ body.no-motion *::after {
   align-items: center;
   gap: 9px;
   user-select: none;
+  flex: 1;
+  min-width: 0;
+}
+
+.brand-mark,
+.brand-name {
+  pointer-events: none;
 }
 
 .brand-mark {
@@ -688,7 +695,50 @@ body.no-motion *::after {
   min-width: 0;
 }
 
-.topbar-left { flex: 1; }
+.topbar-left { flex: 1 1 auto; }
+
+.topbar-drag-spacer {
+  flex: 1 0 36px;
+  align-self: stretch;
+  min-height: 100%;
+}
+
+/* macOS native overlay traffic-light clearance & frameless Linux/Windows resize handles */
+body.platform-macos:not(.is-fullscreen) .sidebar-top {
+  padding-top: 34px;
+}
+
+body.platform-macos:not(.is-fullscreen) .app-shell.sidebar-collapsed .topbar-left {
+  padding-left: 74px;
+}
+
+body.platform-macos .window-controls,
+body.platform-macos .window-resize-handles,
+body.is-maximized .window-resize-handles,
+body.is-fullscreen .window-resize-handles {
+  display: none !important;
+}
+
+.window-resize-handles {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 9999;
+}
+
+.resize-handle {
+  position: fixed;
+  pointer-events: auto;
+}
+
+.resize-n { top: 0; left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
+.resize-s { bottom: 0; left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
+.resize-w { left: 0; top: 10px; bottom: 10px; width: 5px; cursor: ew-resize; }
+.resize-e { right: 0; top: 10px; bottom: 10px; width: 5px; cursor: ew-resize; }
+.resize-nw { top: 0; left: 0; width: 11px; height: 11px; cursor: nwse-resize; }
+.resize-ne { top: 0; right: 0; width: 11px; height: 11px; cursor: nesw-resize; }
+.resize-sw { bottom: 0; left: 0; width: 11px; height: 11px; cursor: nesw-resize; }
+.resize-se { bottom: 0; right: 0; width: 11px; height: 11px; cursor: nwse-resize; }
 
 /* Custom Native Window Controls (Frameless Tauri Mode) */
 .window-controls {

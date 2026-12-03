@@ -2,6 +2,34 @@ param(
   [Parameter(Mandatory = $true)][string]$Payload
 )
 $ErrorActionPreference = 'Stop'
+
+# CRITICAL: Set Per-Monitor V2 DPI awareness BEFORE loading System.Windows.Forms or
+# System.Drawing so Screen::AllScreens, Cursor::Position, CopyFromScreen, and
+# SetCursorPos all operate in true physical pixels at 125%/150%/200% scaling.
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class GatitaDpiBootstrap {
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    public static void Enable() {
+        try {
+            if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+        } catch {
+            // Fall back on older Windows versions.
+        }
+        try {
+            SetProcessDPIAware();
+        } catch {
+            // Ignore.
+        }
+    }
+}
+"@
+[GatitaDpiBootstrap]::Enable()
+
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -11,15 +39,33 @@ Add-Type -TypeDefinition @"
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
 public static class GatitaInput {
-    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, IntPtr dwExtraInfo);
     [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+    [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct INPUT {
@@ -74,18 +120,43 @@ public static class GatitaInput {
     public const uint WHEEL = 0x0800;
     public const uint HWHEEL = 0x1000;
 
-    public static void EnableDpiAwareness() {
+    public static double GetMonitorScale(int x, int y) {
         try {
-            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (IntPtr)(-4)
-            if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+            var pt = new POINT { X = x, Y = y };
+            IntPtr mon = MonitorFromPoint(pt, 2); // MONITOR_DEFAULTTONEAREST
+            uint dx, dy;
+            if (mon != IntPtr.Zero && GetDpiForMonitor(mon, 0, out dx, out dy) == 0 && dx > 0) {
+                return Math.Round(dx / 96.0, 2);
+            }
         } catch {
-            // Older Windows builds fall back to SetProcessDPIAware.
+            // shcore.dll unavailable on older Windows.
         }
+        return 1.0;
+    }
+
+    public static string GetForegroundTitle() {
         try {
-            SetProcessDPIAware();
+            IntPtr hwnd = GetForegroundWindow();
+            if (hwnd == IntPtr.Zero) return "";
+            var sb = new StringBuilder(512);
+            GetWindowText(hwnd, sb, sb.Capacity);
+            return sb.ToString().Trim();
+        } catch {
+            return "";
+        }
+    }
+
+    public static int[] GetForegroundRect() {
+        try {
+            IntPtr hwnd = GetForegroundWindow();
+            RECT r;
+            if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out r)) {
+                return new int[] { r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top };
+            }
         } catch {
             // Ignore.
         }
+        return null;
     }
 
     public static void Move(int x, int y) {
@@ -151,11 +222,11 @@ public static class GatitaInput {
     }
 
     private static bool IsExtendedKey(ushort vk) {
-        return vk == 0xA3 || vk == 0xA5 // RControl, RMenu
-            || vk == 0x5B || vk == 0x5C || vk == 0x5D // LWin, RWin, Apps
-            || (vk >= 0x21 && vk <= 0x28) // PgUp, PgDn, End, Home, Left, Up, Right, Down
-            || vk == 0x2C || vk == 0x2D || vk == 0x2E // PrintScreen, Insert, Delete
-            || vk == 0x6F || vk == 0x90; // NumpadDivide, NumLock
+        return vk == 0xA3 || vk == 0xA5
+            || vk == 0x5B || vk == 0x5C || vk == 0x5D
+            || (vk >= 0x21 && vk <= 0x28)
+            || vk == 0x2C || vk == 0x2D || vk == 0x2E
+            || vk == 0x6F || vk == 0x90;
     }
 
     public static void TypeText(string text, int charDelayMs) {
@@ -353,11 +424,25 @@ public static class GatitaInput {
 }
 "@ -ReferencedAssemblies System.Windows.Forms, System.Drawing
 
-[GatitaInput]::EnableDpiAwareness()
 $action = [string]$json.action
 
 function Out-Json($obj) {
   $obj | ConvertTo-Json -Compress -Depth 6
+}
+
+function Get-ActiveWindowInfo() {
+  $title = [GatitaInput]::GetForegroundTitle()
+  $rect = [GatitaInput]::GetForegroundRect()
+  if ($rect -and $rect.Length -eq 4) {
+    return @{
+      title = $title
+      left = $rect[0]
+      top = $rect[1]
+      width = $rect[2]
+      height = $rect[3]
+    }
+  }
+  return @{ title = $title }
 }
 
 function Get-MonitorsList() {
@@ -365,6 +450,9 @@ function Get-MonitorsList() {
   $list = @()
   for ($i = 0; $i -lt $screens.Length; $i++) {
     $s = $screens[$i]
+    $cx = $s.Bounds.Left + [int]($s.Bounds.Width / 2)
+    $cy = $s.Bounds.Top + [int]($s.Bounds.Height / 2)
+    $scale = [GatitaInput]::GetMonitorScale($cx, $cy)
     $list += @{
       index = $i
       primary = [bool]$s.Primary
@@ -374,6 +462,7 @@ function Get-MonitorsList() {
       height = $s.Bounds.Height
       workWidth = $s.WorkingArea.Width
       workHeight = $s.WorkingArea.Height
+      scale = $scale
     }
   }
   return ,$list
@@ -387,6 +476,29 @@ function Col-Label([int]$index) {
     $n = [int][Math]::Floor($n / 26) - 1
   }
   return $out
+}
+
+function Save-OptimalImage($bitmap, $outputPath) {
+  $directory = Split-Path -Parent $outputPath
+  if (!(Test-Path $directory)) { New-Item -ItemType Directory -Force -Path $directory | Out-Null }
+
+  $bitmap.Save($outputPath, [System.Drawing.Imaging.ImageFormat]::Png)
+  $sizeBytes = (Get-Item $outputPath).Length
+  if ($sizeBytes -le 1572864) {
+    return @{ path = $outputPath; mediaType = 'image/png' }
+  }
+
+  $jpgPath = [System.IO.Path]::ChangeExtension($outputPath, '.jpg')
+  $jpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+  if ($jpegCodec) {
+    $encParams = New-Object System.Drawing.Imaging.EncoderParameters 1
+    $encParams.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality), ([long]90)
+    $bitmap.Save($jpgPath, $jpegCodec, $encParams)
+    $encParams.Dispose()
+    Remove-Item -LiteralPath $outputPath -Force -ErrorAction SilentlyContinue
+    return @{ path = $jpgPath; mediaType = 'image/jpeg' }
+  }
+  return @{ path = $outputPath; mediaType = 'image/png' }
 }
 
 function Invoke-Screenshot($shot) {
@@ -410,15 +522,31 @@ function Invoke-Screenshot($shot) {
   $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
   $graphics.Dispose()
 
-  $maxWidth = 1440
+  $maxWidth = 1920
+  if ($null -ne $shot.maxWidth -and [int]$shot.maxWidth -ge 640 -and [int]$shot.maxWidth -le 2560) {
+    $maxWidth = [int]$shot.maxWidth
+  }
+
+  $targetW = $bitmap.Width
+  $targetH = $bitmap.Height
   if ($bitmap.Width -gt $maxWidth) {
     $ratio = $maxWidth / $bitmap.Width
-    $newWidth = [int]$maxWidth
-    $newHeight = [Math]::Max(32, [int][Math]::Round($bitmap.Height * $ratio))
-    $scaled = New-Object System.Drawing.Bitmap $newWidth, $newHeight
+    $targetW = [int]$maxWidth
+    $targetH = [Math]::Max(32, [int][Math]::Round($bitmap.Height * $ratio))
+  } elseif ($shot.crop -and $bitmap.Width -lt 960) {
+    $upScale = [Math]::Min(2.5, 1280.0 / $bitmap.Width)
+    if ($upScale -gt 1.05) {
+      $targetW = [int][Math]::Round($bitmap.Width * $upScale)
+      $targetH = [int][Math]::Round($bitmap.Height * $upScale)
+    }
+  }
+
+  if ($targetW -ne $bitmap.Width -or $targetH -ne $bitmap.Height) {
+    $scaled = New-Object System.Drawing.Bitmap $targetW, $targetH
     $scaledGraphics = [System.Drawing.Graphics]::FromImage($scaled)
     $scaledGraphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-    $scaledGraphics.DrawImage($bitmap, 0, 0, $newWidth, $newHeight)
+    $scaledGraphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $scaledGraphics.DrawImage($bitmap, 0, 0, $targetW, $targetH)
     $scaledGraphics.Dispose()
     $bitmap.Dispose()
     $bitmap = $scaled
@@ -444,56 +572,96 @@ function Invoke-Screenshot($shot) {
     $h = [float]$bitmap.Height
 
     if ($drawGrid) {
-      $linePen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(78, 255, 102, 0)), 1
-      $dotBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(95, 255, 255, 255))
-      $pillBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(155, 10, 10, 12))
-      $labelBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(230, 255, 160, 90))
-      $rulerBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(200, 236, 236, 236))
-      $font = New-Object System.Drawing.Font ('Consolas', 8.0, [System.Drawing.FontStyle]::Bold)
-      $rulerFont = New-Object System.Drawing.Font ('Consolas', 7.5, [System.Drawing.FontStyle]::Regular)
+      # Precision non-occluding 0..1000 coordinate overlay (never covers buttons in the middle of the screen)
+      $minorPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(24, 255, 130, 30)), 1
+      $majorPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(58, 255, 115, 20)), 1
+      $crossPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(115, 255, 165, 90)), 1
+      $pillBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(165, 12, 14, 18))
+      $rulerBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(235, 245, 245, 245))
+      $cellEdgeBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(215, 255, 165, 90))
+      $rulerFont = New-Object System.Drawing.Font ('Consolas', 8.0, [System.Drawing.FontStyle]::Bold)
+      $edgeFont = New-Object System.Drawing.Font ('Consolas', 7.5, [System.Drawing.FontStyle]::Bold)
 
-      $cellW = $w / $cols
-      $cellH = $h / $rows
-
-      for ($c = 1; $c -lt $cols; $c++) {
-        $cx = $c * $cellW
-        $g.DrawLine($linePen, $cx, 0, $cx, $h)
-      }
-      for ($r = 1; $r -lt $rows; $r++) {
-        $ry = $r * $cellH
-        $g.DrawLine($linePen, 0, $ry, $w, $ry)
+      for ($t = 50; $t -lt 1000; $t += 50) {
+        $px = ($t / 1000.0) * $w
+        $py = ($t / 1000.0) * $h
+        $pen = if ($t % 100 -eq 0) { $majorPen } else { $minorPen }
+        $g.DrawLine($pen, $px, 0, $px, $h)
+        $g.DrawLine($pen, 0, $py, $w, $py)
       }
 
-      for ($r = 0; $r -lt $rows; $r++) {
-        for ($c = 0; $c -lt $cols; $c++) {
-          $x0 = $c * $cellW
-          $y0 = $r * $cellH
-          $centerX = $x0 + ($cellW * 0.5)
-          $centerY = $y0 + ($cellH * 0.5)
-          $g.FillEllipse($dotBrush, [float]($centerX - 1.5), [float]($centerY - 1.5), 3.0, 3.0)
-
-          $lbl = (Col-Label $c) + ($r + 1).ToString()
-          $sz = $g.MeasureString($lbl, $font)
-          if ($cellW -ge ($sz.Width + 4) -and $cellH -ge ($sz.Height + 4)) {
-            $g.FillRectangle($pillBrush, [float]($x0 + 2), [float]($y0 + 2), [float]($sz.Width + 2), [float]($sz.Height))
-            $g.DrawString($lbl, $font, $labelBrush, [float]($x0 + 3), [float]($y0 + 2))
-          }
+      for ($tx = 100; $tx -le 900; $tx += 100) {
+        for ($ty = 100; $ty -le 900; $ty += 100) {
+          $cx = ($tx / 1000.0) * $w
+          $cy = ($ty / 1000.0) * $h
+          $g.DrawLine($crossPen, [float]($cx - 4), $cy, [float]($cx + 4), $cy)
+          $g.DrawLine($crossPen, $cx, [float]($cy - 4), $cx, [float]($cy + 4))
         }
       }
 
-      # Subtle 0..1000 normalized ruler ticks along top and left edges
+      # 0..1000 ruler labels along ALL 4 edges
       for ($t = 100; $t -le 900; $t += 100) {
         $tx = ($t / 1000.0) * $w
         $ty = ($t / 1000.0) * $h
         $tStr = $t.ToString()
         $tsz = $g.MeasureString($tStr, $rulerFont)
-        $g.FillRectangle($pillBrush, [float]($tx - ($tsz.Width / 2)), [float]($h - $tsz.Height - 2), [float]$tsz.Width, [float]$tsz.Height)
-        $g.DrawString($tStr, $rulerFont, $rulerBrush, [float]($tx - ($tsz.Width / 2)), [float]($h - $tsz.Height - 2))
-        $g.FillRectangle($pillBrush, [float]($w - $tsz.Width - 2), [float]($ty - ($tsz.Height / 2)), [float]$tsz.Width, [float]$tsz.Height)
-        $g.DrawString($tStr, $rulerFont, $rulerBrush, [float]($w - $tsz.Width - 2), [float]($ty - ($tsz.Height / 2)))
+        $rw = [float]($tsz.Width + 2)
+        $rh = [float]$tsz.Height
+        # Top & Bottom X rulers
+        $rx = [float][Math]::Max(2, [Math]::Min($w - $rw - 2, $tx - ($rw / 2)))
+        $g.FillRectangle($pillBrush, $rx, [float]2, $rw, $rh)
+        $g.DrawString($tStr, $rulerFont, $rulerBrush, [float]($rx + 1), [float]2)
+        $g.FillRectangle($pillBrush, $rx, [float]($h - $rh - 2), $rw, $rh)
+        $g.DrawString($tStr, $rulerFont, $rulerBrush, [float]($rx + 1), [float]($h - $rh - 2))
+        # Left & Right Y rulers
+        $ry = [float][Math]::Max(2, [Math]::Min($h - $rh - 2, $ty - ($rh / 2)))
+        $g.FillRectangle($pillBrush, [float]2, $ry, $rw, $rh)
+        $g.DrawString($tStr, $rulerFont, $rulerBrush, [float]3, $ry)
+        $g.FillRectangle($pillBrush, [float]($w - $rw - 2), $ry, $rw, $rh)
+        $g.DrawString($tStr, $rulerFont, $rulerBrush, [float]($w - $rw - 1), $ry)
       }
 
-      $linePen.Dispose(); $dotBrush.Dispose(); $pillBrush.Dispose(); $labelBrush.Dispose(); $rulerBrush.Dispose(); $font.Dispose(); $rulerFont.Dispose()
+      # Edge-only column (A..P) and row (1..10) hints so cells stay usable without occluding content
+      $cellW = $w / $cols
+      $cellH = $h / $rows
+      for ($c = 0; $c -lt $cols; $c++) {
+        $lbl = Col-Label $c
+        $sz = $g.MeasureString($lbl, $edgeFont)
+        $lx = [float](($c + 0.5) * $cellW - ($sz.Width / 2))
+        if ($cellW -ge ($sz.Width + 6)) {
+          $g.FillRectangle($pillBrush, $lx, [float]19, [float]($sz.Width + 1), [float]$sz.Height)
+          $g.DrawString($lbl, $edgeFont, $cellEdgeBrush, $lx, [float]19)
+        }
+      }
+      for ($r = 0; $r -lt $rows; $r++) {
+        $lbl = ($r + 1).ToString()
+        $sz = $g.MeasureString($lbl, $edgeFont)
+        $ly = [float](($r + 0.5) * $cellH - ($sz.Height / 2))
+        if ($cellH -ge ($sz.Height + 6)) {
+          $g.FillRectangle($pillBrush, [float]32, $ly, [float]($sz.Width + 1), [float]$sz.Height)
+          $g.DrawString($lbl, $edgeFont, $cellEdgeBrush, [float]32, $ly)
+        }
+      }
+
+      $minorPen.Dispose(); $majorPen.Dispose(); $crossPen.Dispose(); $pillBrush.Dispose()
+      $rulerBrush.Dispose(); $cellEdgeBrush.Dispose(); $rulerFont.Dispose(); $edgeFont.Dispose()
+    }
+
+    # Last click feedback crosshair (cyan bullseye) if inside captured bounds
+    if ($shot.lastClick -and $null -ne $shot.lastClick.x -and $null -ne $shot.lastClick.y) {
+      $lcx = [int]$shot.lastClick.x
+      $lcy = [int]$shot.lastClick.y
+      if ($lcx -ge $bounds.Left -and $lcx -lt ($bounds.Left + $bounds.Width) -and $lcy -ge $bounds.Top -and $lcy -lt ($bounds.Top + $bounds.Height)) {
+        $cx = (($lcx - $bounds.Left) / [float]$bounds.Width) * $w
+        $cy = (($lcy - $bounds.Top) / [float]$bounds.Height) * $h
+        $cyanOuter = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(220, 0, 0, 0)), 4
+        $cyanInner = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(245, 0, 229, 255)), 2
+        $g.DrawEllipse($cyanOuter, [float]($cx - 12), [float]($cy - 12), 24.0, 24.0)
+        $g.DrawEllipse($cyanInner, [float]($cx - 12), [float]($cy - 12), 24.0, 24.0)
+        $g.DrawLine($cyanInner, [float]($cx - 16), $cy, [float]($cx + 16), $cy)
+        $g.DrawLine($cyanInner, $cx, [float]($cy - 16), $cx, [float]($cy + 16))
+        $cyanOuter.Dispose(); $cyanInner.Dispose()
+      }
     }
 
     if ($showCursor -and $cursorPos.X -ge $bounds.Left -and $cursorPos.X -lt ($bounds.Left + $bounds.Width) -and $cursorPos.Y -ge $bounds.Top -and $cursorPos.Y -lt ($bounds.Top + $bounds.Height)) {
@@ -509,23 +677,27 @@ function Invoke-Screenshot($shot) {
     $g.Dispose()
   }
 
-  $directory = Split-Path -Parent $shot.outputPath
-  if (!(Test-Path $directory)) { New-Item -ItemType Directory -Force -Path $directory | Out-Null }
-  $bitmap.Save($shot.outputPath, [System.Drawing.Imaging.ImageFormat]::Png)
+  $saved = Save-OptimalImage $bitmap $shot.outputPath
+  $centerScale = [GatitaInput]::GetMonitorScale(($bounds.Left + [int]($bounds.Width / 2)), ($bounds.Top + [int]($bounds.Height / 2)))
 
   $res = @{
     ok = $true
-    path = $shot.outputPath
+    platform = 'win32'
+    primaryModifier = 'CTRL'
+    path = $saved.path
+    mediaType = $saved.mediaType
     width = $bitmap.Width
     height = $bitmap.Height
     boundsLeft = $bounds.Left
     boundsTop = $bounds.Top
     screenWidth = $bounds.Width
     screenHeight = $bounds.Height
+    scale = $centerScale
     cols = $cols
     rows = $rows
     cursorX = $cursorPos.X
     cursorY = $cursorPos.Y
+    activeWindow = (Get-ActiveWindowInfo)
     monitors = (Get-MonitorsList)
   }
   $bitmap.Dispose()
@@ -606,11 +778,15 @@ try {
       $pos = [System.Windows.Forms.Cursor]::Position
       Out-Json @{
         ok = $true
+        platform = 'win32'
+        primaryModifier = 'CTRL'
         primaryBounds = @{ left = $primary.Left; top = $primary.Top; width = $primary.Width; height = $primary.Height }
         virtualBounds = @{ left = $virtual.Left; top = $virtual.Top; width = $virtual.Width; height = $virtual.Height }
         monitors = (Get-MonitorsList)
         cursorX = $pos.X
         cursorY = $pos.Y
+        scale = [GatitaInput]::GetMonitorScale(($primary.Left + [int]($primary.Width / 2)), ($primary.Top + [int]($primary.Height / 2)))
+        activeWindow = (Get-ActiveWindowInfo)
       }
     }
     'screenshot' {

@@ -41,8 +41,9 @@ const state = {
   authenticated: false,
   online: false,
   savedEmail: '',
-  version: '1.2.3',
-  cliVersion: '1.2.0',
+  version: '1.3.0',
+  cliVersion: '1.3.0',
+  platform: '',
   cwd: '',
   computerAvailable: false,
   config: {
@@ -1176,9 +1177,9 @@ function openSettingsModal() {
       <div class="setting-row ${state.computerAvailable ? '' : 'static'}" ${state.computerAvailable ? 'data-toggle-cfg="computerUse"' : ''}>
         <div>
           <div class="setting-label">Computer use</div>
-          <div class="setting-detail">${state.computerAvailable ? 'Let Gatita take screenshots, click, and type (approval-gated)' : 'Only available on Windows right now'}</div>
+          <div class="setting-detail">${state.computerAvailable ? 'Let Gatita take screenshots, click, and type (approval-gated)' : 'Helper missing for this platform'}</div>
         </div>
-        ${state.computerAvailable ? swToggle(Boolean(c.computerUse)) : '<span class="badge badge-off">Windows only</span>'}
+        ${state.computerAvailable ? swToggle(Boolean(c.computerUse)) : '<span class="badge badge-off">Unavailable</span>'}
       </div>
 
       <div class="modal-divider"></div>
@@ -1200,7 +1201,7 @@ function openSettingsModal() {
       <div class="setting-row" data-open-sub="updates">
         <div>
           <div class="setting-label">Updates</div>
-          <div class="setting-detail">Desktop v${escapeHtml(state.version)} · CLI v${escapeHtml(state.cliVersion || '1.2.0')}</div>
+          <div class="setting-detail">Desktop v${escapeHtml(state.version)} · CLI v${escapeHtml(state.cliVersion || '1.3.0')}</div>
         </div>
         <span class="kbd">Check</span>
       </div>
@@ -1472,14 +1473,21 @@ async function openUsageModal() {
 function openComputerModal() {
   const on = Boolean(state.config.computerUse);
   const avail = Boolean(state.computerAvailable);
+  const isMac = state.platform === 'darwin' || document.body.classList.contains('platform-macos');
+  const isLinux = state.platform === 'linux' || document.body.classList.contains('platform-linux');
+  const platformNote = isMac
+    ? '<div class="setting-detail">• <b>macOS permissions:</b> Requires Screen Recording &amp; Accessibility access in <b>System Settings → Privacy &amp; Security</b>.</div>'
+    : isLinux
+      ? '<div class="setting-detail">• <b>Linux tools:</b> Uses <code>scrot</code>/<code>maim</code> + <code>xdotool</code> on X11, or <code>grim</code> + <code>ydotool</code> on Wayland.</div>'
+      : '';
   openModal({
     title: 'Computer Use',
-    subtitle: avail ? (on ? 'enabled' : 'disabled') : 'Windows only',
+    subtitle: avail ? (on ? 'enabled' : 'disabled') : 'unavailable',
     bodyHtml: `
       <div class="setting-row ${avail ? '' : 'static'}" id="compToggleRow">
         <div>
           <div class="setting-label">Desktop control</div>
-          <div class="setting-detail">${avail ? 'Dedicated server computer-use specialist model orchestrating grid clicks, zoom regions, shortcuts, and timed sequences' : 'Computer use is currently supported on Windows only'}</div>
+          <div class="setting-detail">${avail ? 'Dedicated server computer-use specialist model orchestrating high-res screenshots, 0–1000 rulers, zoom regions, shortcuts, and timed sequences' : 'Computer use helper is unavailable on this system'}</div>
         </div>
         ${avail ? `<span class="switch ${on ? 'on' : ''}"></span>` : '<span class="badge badge-off">Unavailable</span>'}
       </div>
@@ -1487,8 +1495,9 @@ function openComputerModal() {
       <div class="setting-row static" style="flex-direction:column;align-items:flex-start;gap:6px;">
         <div class="setting-label">Capabilities</div>
         <div class="setting-detail">• <b>Orchestrator &amp; specialist:</b> Your active model plans and communicates with the dedicated desktop specialist via <code>computer_use</code>.</div>
-        <div class="setting-detail">• <b>All screen sizes &amp; DPI:</b> 16×10 visual grid (<code>A1–P10</code>) + <code>0–1000</code> normalized rulers + multi-monitor aware.</div>
-        <div class="setting-detail">• <b>Timed input sequences:</b> Chain clicks, shortcuts (<code>CTRL+S</code>, <code>WIN+R</code>, <code>ALT+TAB</code>), typing, and waits in one step.</div>
+        <div class="setting-detail">• <b>All screen sizes &amp; DPI:</b> High-res screenshots with non-occluding <code>0–1000</code> 4-edge rulers, zoom regions, and multi-monitor/Retina awareness.</div>
+        <div class="setting-detail">• <b>Timed input sequences:</b> Chain clicks, OS shortcuts (<code>CMD+L</code> / <code>CTRL+S</code> / <code>WIN+R</code>), typing, and waits in one step.</div>
+        ${platformNote}
       </div>
       <div class="modal-divider"></div>
       <div class="setting-row static" style="flex-direction:column;align-items:flex-start;gap:6px;">
@@ -2347,7 +2356,7 @@ async function handleSlashCommand(raw) {
     }
     case 'version':
     case 'v':
-      showToast(`Gatita Studio Desktop v${state.version} (CLI v${state.cliVersion || '1.2.0'})`);
+      showToast(`Gatita Studio Desktop v${state.version} (CLI v${state.cliVersion || '1.3.0'})`);
       return true;
     case 'compact': await compactChat(); return true;
     case 'clear':
@@ -3098,7 +3107,55 @@ function initWindowControls() {
   if (!tauriWin && !invoke) return;
 
   const controls = $('windowControls');
-  if (controls) controls.classList.remove('hidden');
+  const resizeHandles = $('windowResizeHandles');
+
+  const applyPlatformClasses = (osName, decorated) => {
+    const raw = String(osName || '').toLowerCase();
+    const isMac = raw === 'macos' || raw === 'darwin' || /mac/i.test(navigator.platform || navigator.userAgent);
+    const isLinux = raw === 'linux' || (!isMac && /linux/i.test(navigator.platform || navigator.userAgent));
+    document.body.classList.toggle('platform-macos', isMac);
+    document.body.classList.toggle('platform-linux', isLinux);
+    document.body.classList.toggle('platform-windows', !isMac && !isLinux);
+    const showCustomChrome = typeof decorated === 'boolean' ? !decorated : !isMac;
+    if (controls) controls.classList.toggle('hidden', !showCustomChrome);
+    if (resizeHandles) resizeHandles.classList.toggle('hidden', !showCustomChrome);
+  };
+
+  if (invoke) {
+    invoke('get_window_platform')
+      .then((info) => applyPlatformClasses(info?.os, info?.decorated))
+      .catch(() => applyPlatformClasses('', undefined));
+  } else {
+    applyPlatformClasses('', undefined);
+  }
+
+  const syncWindowState = async () => {
+    try {
+      let st = null;
+      if (invoke) {
+        st = await invoke('get_window_state').catch(() => null);
+      }
+      if (!st && tauriWin) {
+        const [maximized, fullscreen] = await Promise.all([
+          tauriWin.isMaximized?.().catch(() => false),
+          tauriWin.isFullscreen?.().catch(() => false),
+        ]);
+        st = { maximized: Boolean(maximized), fullscreen: Boolean(fullscreen) };
+      }
+      if (st) {
+        document.body.classList.toggle('is-maximized', Boolean(st.maximized));
+        document.body.classList.toggle('is-fullscreen', Boolean(st.fullscreen));
+      }
+    } catch {
+      // Ignore state sync errors outside Tauri.
+    }
+  };
+  syncWindowState();
+  let stateTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(stateTimer);
+    stateTimer = setTimeout(syncWindowState, 90);
+  });
 
   const doDrag = () => {
     if (invoke) {
@@ -3107,34 +3164,89 @@ function initWindowControls() {
       tauriWin?.startDragging?.().catch(() => {});
     }
   };
+  const doFullscreen = () => {
+    if (invoke) {
+      invoke('toggle_fullscreen_window')
+        .then(() => setTimeout(syncWindowState, 80))
+        .catch(async () => {
+          const cur = await tauriWin?.isFullscreen?.().catch(() => false);
+          await tauriWin?.setFullscreen?.(!cur).catch(() => {});
+          setTimeout(syncWindowState, 80);
+        });
+    } else if (tauriWin?.setFullscreen) {
+      tauriWin.isFullscreen?.()
+        .then((cur) => tauriWin.setFullscreen(!cur))
+        .then(() => setTimeout(syncWindowState, 80))
+        .catch(() => {});
+    }
+  };
   const doMin = () => {
     if (invoke) invoke('minimize_window').catch(() => tauriWin?.minimize?.());
     else tauriWin?.minimize?.();
   };
   const doMax = () => {
-    if (invoke) invoke('toggle_maximize_window').catch(() => tauriWin?.toggleMaximize?.());
-    else tauriWin?.toggleMaximize?.();
+    if (invoke) {
+      invoke('toggle_maximize_window')
+        .then(() => setTimeout(syncWindowState, 60))
+        .catch(() => tauriWin?.toggleMaximize?.());
+    } else {
+      tauriWin?.toggleMaximize?.();
+    }
   };
   const doClose = () => {
     if (invoke) invoke('close_window').catch(() => tauriWin?.close?.());
     else tauriWin?.close?.();
   };
 
+  $('winFullscreenBtn')?.addEventListener('click', doFullscreen);
   $('winMinBtn')?.addEventListener('click', doMin);
   $('winMaxBtn')?.addEventListener('click', doMax);
   $('winCloseBtn')?.addEventListener('click', doClose);
 
-  // Make both the topbar and the sidebar brand header draggable on Linux, macOS, and Windows.
+  // Wire 8-direction resize handles for undecorated Linux/Windows frameless mode.
+  resizeHandles?.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    const handle = e.target.closest('[data-resize]');
+    if (!handle) return;
+    const direction = handle.dataset.resize;
+    if (!direction) return;
+    if (invoke) {
+      invoke('start_resize_window', { direction }).catch(() => tauriWin?.startResizeDragging?.(direction).catch(() => {}));
+    } else {
+      tauriWin?.startResizeDragging?.(direction).catch(() => {});
+    }
+  });
+
+  // Never call e.preventDefault() on mousedown here: Tauri's native data-tauri-drag-region
+  // listener needs the unmodified mousedown event on GTK/WebKitGTK and macOS WKWebView,
+  // and double-click maximize needs the dblclick event intact.
+  const isInteractiveTarget = (target) => Boolean(target?.closest?.('button, input, textarea, select, a, .chat-tab, .pill'));
   for (const el of [$('topHeader'), document.querySelector('.brand-row')]) {
     if (!el) continue;
+    el.addEventListener('dblclick', (e) => {
+      if (isInteractiveTarget(e.target)) return;
+      doMax();
+    });
     el.addEventListener('mousedown', (e) => {
-      if (e.button !== 0) return;
-      if (e.target.closest('button, input, a, .chat-tab, .pill')) return;
-      e.preventDefault();
-      if (e.detail === 2) doMax();
-      else doDrag();
+      if (e.button !== 0 || e.detail !== 1) return;
+      if (isInteractiveTarget(e.target)) return;
+      if (e.target?.hasAttribute?.('data-tauri-drag-region')) return;
+      doDrag();
     });
   }
+
+  // Native fullscreen hotkeys: F11 (Windows/Linux) and Ctrl+Cmd+F (macOS).
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'F11') {
+      e.preventDefault();
+      doFullscreen();
+      return;
+    }
+    if (document.body.classList.contains('platform-macos') && e.ctrlKey && e.metaKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      doFullscreen();
+    }
+  });
 }
 
 async function init() {

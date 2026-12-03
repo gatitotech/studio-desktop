@@ -1,6 +1,6 @@
 [package]
 name = "gatita-studio-desktop"
-version = "1.2.3"
+version = "1.3.0"
 description = "Gatita Studio Desktop — lightweight cross-platform native desktop app"
 authors = ["Gatita"]
 edition = "2021"
