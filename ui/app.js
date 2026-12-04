@@ -3210,10 +3210,10 @@ function initWindowControls() {
     if (!handle) return;
     const direction = handle.dataset.resize;
     if (!direction) return;
-    if (invoke) {
-      invoke('start_resize_window', { direction }).catch(() => tauriWin?.startResizeDragging?.(direction).catch(() => {}));
-    } else {
-      tauriWin?.startResizeDragging?.(direction).catch(() => {});
+    if (tauriWin?.startResizeDragging) {
+      tauriWin.startResizeDragging(direction).catch(() => {});
+    } else if (invoke) {
+      invoke('plugin:window|start_resize_dragging', { label: 'main', value: direction }).catch(() => {});
     }
   });
 

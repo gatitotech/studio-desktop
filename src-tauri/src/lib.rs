@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use tauri::{Manager, ResizeDirection, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(target_os = "macos")]
 use tauri::TitleBarStyle;
@@ -154,25 +154,6 @@ fn drag_window(window: tauri::WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn start_resize_window(window: tauri::WebviewWindow, direction: String) -> Result<(), String> {
-    if window.is_fullscreen().unwrap_or(false) {
-        return Ok(());
-    }
-    let dir = match direction.as_str() {
-        "North" => ResizeDirection::North,
-        "South" => ResizeDirection::South,
-        "East" => ResizeDirection::East,
-        "West" => ResizeDirection::West,
-        "NorthEast" => ResizeDirection::NorthEast,
-        "NorthWest" => ResizeDirection::NorthWest,
-        "SouthEast" => ResizeDirection::SouthEast,
-        "SouthWest" => ResizeDirection::SouthWest,
-        _ => return Err(format!("Unknown resize direction: {direction}")),
-    };
-    window.start_resize_dragging(dir).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 fn minimize_window(window: tauri::WebviewWindow) -> Result<(), String> {
     window.minimize().map_err(|e| e.to_string())
 }
@@ -216,7 +197,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_window_platform,
             drag_window,
-            start_resize_window,
             minimize_window,
             toggle_maximize_window,
             toggle_fullscreen_window,
