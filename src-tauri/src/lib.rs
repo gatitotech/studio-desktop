@@ -9,7 +9,7 @@ use tauri::{
     AppHandle, Emitter, Manager, Position, RunEvent, Size, State, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
 };
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 #[cfg(target_os = "macos")]
 use tauri::TitleBarStyle;
@@ -30,6 +30,10 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn escape_shortcut() -> Shortcut {
+    Shortcut::new(None::<Modifiers>, Code::Escape)
 }
 
 /// Strip the Windows `\\?\` verbatim prefix that `Path::canonicalize` / `resource_dir()`
@@ -257,7 +261,7 @@ fn computer_overlay_start(app: AppHandle, state: State<'_, OverlayState>) -> Res
     let _ = win.set_always_on_top(true);
     let _ = win.show();
 
-    let esc = Shortcut::new(None, Code::Escape);
+    let esc = escape_shortcut();
     if !app.global_shortcut().is_registered(esc) {
         let _ = app.global_shortcut().register(esc);
     }
@@ -272,9 +276,9 @@ fn computer_overlay_start(app: AppHandle, state: State<'_, OverlayState>) -> Res
 #[tauri::command]
 fn computer_overlay_stop(app: AppHandle, state: State<'_, OverlayState>) -> Result<(), String> {
     state.active.store(false, Ordering::SeqCst);
-    let gen = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
-    let esc = Shortcut::new(None, Code::Escape);
+    let esc = escape_shortcut();
     if app.global_shortcut().is_registered(esc) {
         let _ = app.global_shortcut().unregister(esc);
     }
@@ -288,7 +292,7 @@ fn computer_overlay_stop(app: AppHandle, state: State<'_, OverlayState>) -> Resu
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(260));
         let st = app_clone.state::<OverlayState>();
-        if !st.active.load(Ordering::SeqCst) && st.generation.load(Ordering::SeqCst) == gen {
+        if !st.active.load(Ordering::SeqCst) && st.generation.load(Ordering::SeqCst) == generation {
             if let Some(ov) = app_clone.get_webview_window("computer-overlay") {
                 let _ = ov.hide();
             }
@@ -332,7 +336,8 @@ pub fn run() {
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
-                    if event.state == ShortcutState::Pressed && shortcut.matches(None, Code::Escape)
+                    if event.state == ShortcutState::Pressed
+                        && shortcut.matches(Modifiers::empty(), Code::Escape)
                     {
                         let state = app.state::<OverlayState>();
                         if !state.active.load(Ordering::SeqCst) {
@@ -343,9 +348,7 @@ pub fn run() {
                         }
                         state.active.store(false, Ordering::SeqCst);
                         state.generation.fetch_add(1, Ordering::SeqCst);
-                        let _ = app
-                            .global_shortcut()
-                            .unregister(Shortcut::new(None, Code::Escape));
+                        let _ = app.global_shortcut().unregister(escape_shortcut());
                         let _ = app.emit(
                             "gatita-overlay-state",
                             serde_json::json!({ "active": false, "cancelled": true }),
@@ -434,8 +437,7 @@ pub fn run() {
         .expect("error while building Gatita Studio Desktop")
         .run(|app_handle, event| {
             if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
-                let esc = Shortcut::new(None, Code::Escape);
-                let _ = app_handle.global_shortcut().unregister(esc);
+                let _ = app_handle.global_shortcut().unregister(escape_shortcut());
                 if let Some(state) = app_handle.try_state::<BackendState>() {
                     if let Ok(mut guard) = state.0.lock() {
                         if let Some(mut proc) = guard.take() {
