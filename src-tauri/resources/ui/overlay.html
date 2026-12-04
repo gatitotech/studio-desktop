@@ -30,11 +30,11 @@
       opacity: 0;
       transition: opacity 220ms ease;
       background:
-        radial-gradient(ellipse at center, rgba(255, 118, 32, 0) 64%, rgba(255, 118, 32, 0.085) 88%, rgba(255, 102, 16, 0.22) 100%);
+        radial-gradient(ellipse at center, rgba(255, 118, 32, 0) 60%, rgba(255, 118, 32, 0.12) 86%, rgba(255, 102, 16, 0.30) 100%);
       box-shadow:
-        inset 0 0 54px 8px rgba(255, 110, 24, 0.24),
-        inset 0 0 18px 2px rgba(255, 136, 48, 0.28);
-      border: 2px solid rgba(255, 126, 36, 0.34);
+        inset 0 0 68px 12px rgba(255, 110, 24, 0.32),
+        inset 0 0 22px 3px rgba(255, 140, 48, 0.38);
+      border: 2px solid rgba(255, 128, 38, 0.48);
     }
 
     body.active .vignette {
@@ -45,13 +45,13 @@
     @keyframes vignette-breathe {
       0%, 100% {
         box-shadow:
-          inset 0 0 50px 6px rgba(255, 110, 24, 0.20),
-          inset 0 0 16px 2px rgba(255, 136, 48, 0.24);
+          inset 0 0 62px 10px rgba(255, 110, 24, 0.28),
+          inset 0 0 20px 3px rgba(255, 140, 48, 0.34);
       }
       50% {
         box-shadow:
-          inset 0 0 64px 10px rgba(255, 110, 24, 0.30),
-          inset 0 0 22px 3px rgba(255, 148, 60, 0.34);
+          inset 0 0 78px 14px rgba(255, 110, 24, 0.38),
+          inset 0 0 28px 4px rgba(255, 152, 62, 0.44);
       }
     }
 
@@ -473,12 +473,21 @@
           activeAppName = '';
           cursorTag.textContent = 'gatita';
           setHud('Gatita active');
+          cur.shown = true;
+          cursorEl.classList.add('visible');
+          applyCursorTransform(cur.x, cur.y);
         } else {
+          cur.shown = false;
           cursorEl.classList.remove('visible', 'pressing');
           badgeEl.classList.remove('show');
           trailSvg.innerHTML = '';
         }
       }
+
+      window.__gatitaOverlay = {
+        setState: handleState,
+        handleEvent: handleActivityEvent,
+      };
 
       const listen = window.__TAURI__?.event?.listen;
       const invoke = window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke;

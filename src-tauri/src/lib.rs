@@ -213,16 +213,35 @@ fn close_window(window: tauri::WebviewWindow) -> Result<(), String> {
     window.close().map_err(|e| e.to_string())
 }
 
+fn position_overlay_on_primary(app: &AppHandle, win: &WebviewWindow) {
+    let _ = win.set_ignore_cursor_events(true);
+    let _ = win.set_always_on_top(true);
+    let _ = win.set_visible_on_all_workspaces(true);
+    if let Ok(Some(mon)) = app.primary_monitor() {
+        let _ = win.set_position(Position::Physical(*mon.position()));
+        let _ = win.set_size(Size::Physical(*mon.size()));
+    }
+}
+
 fn ensure_overlay_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(existing) = app.get_webview_window("computer-overlay") {
-        let _ = existing.set_ignore_cursor_events(true);
-        let _ = existing.set_always_on_top(true);
-        if let Ok(Some(mon)) = app.primary_monitor() {
-            let _ = existing.set_position(Position::Physical(*mon.position()));
-            let _ = existing.set_size(Size::Physical(*mon.size()));
-        }
+        position_overlay_on_primary(app, &existing);
         return Ok(existing);
     }
+
+    let (lx, ly, lw, lh) = if let Ok(Some(mon)) = app.primary_monitor() {
+        let scale = mon.scale_factor().max(1.0);
+        let pos = mon.position();
+        let sz = mon.size();
+        (
+            f64::from(pos.x) / scale,
+            f64::from(pos.y) / scale,
+            f64::from(sz.width) / scale,
+            f64::from(sz.height) / scale,
+        )
+    } else {
+        (0.0, 0.0, 1440.0, 900.0)
+    };
 
     let win = WebviewWindowBuilder::new(
         app,
@@ -230,11 +249,16 @@ fn ensure_overlay_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         WebviewUrl::App("overlay.html".into()),
     )
     .title("Gatita Computer Overlay")
+    .position(lx, ly)
+    .inner_size(lw, lh)
     .decorations(false)
     .transparent(true)
+    .background_color(tauri::window::Color(0, 0, 0, 0))
     .always_on_top(true)
+    .visible_on_all_workspaces(true)
     .skip_taskbar(true)
     .focusable(false)
+    .focused(false)
     .shadow(false)
     .resizable(false)
     .visible(false)
@@ -242,23 +266,18 @@ fn ensure_overlay_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     .build()
     .map_err(|e| e.to_string())?;
 
-    let _ = win.set_ignore_cursor_events(true);
-    let _ = win.set_always_on_top(true);
-    if let Ok(Some(mon)) = app.primary_monitor() {
-        let _ = win.set_position(Position::Physical(*mon.position()));
-        let _ = win.set_size(Size::Physical(*mon.size()));
-    }
+    position_overlay_on_primary(app, &win);
     Ok(win)
 }
 
 #[tauri::command]
-fn computer_overlay_start(app: AppHandle, state: State<'_, OverlayState>) -> Result<(), String> {
+async fn computer_overlay_start(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<OverlayState>();
     state.generation.fetch_add(1, Ordering::SeqCst);
     state.active.store(true, Ordering::SeqCst);
 
     let win = ensure_overlay_window(&app)?;
-    let _ = win.set_ignore_cursor_events(true);
-    let _ = win.set_always_on_top(true);
+    position_overlay_on_primary(&app, &win);
     let _ = win.show();
 
     let esc = escape_shortcut();
@@ -270,11 +289,13 @@ fn computer_overlay_start(app: AppHandle, state: State<'_, OverlayState>) -> Res
         "gatita-overlay-state",
         serde_json::json!({ "active": true }),
     );
+    let _ = win.eval("window.__gatitaOverlay && window.__gatitaOverlay.setState({ active: true });");
     Ok(())
 }
 
 #[tauri::command]
-fn computer_overlay_stop(app: AppHandle, state: State<'_, OverlayState>) -> Result<(), String> {
+async fn computer_overlay_stop(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<OverlayState>();
     state.active.store(false, Ordering::SeqCst);
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
@@ -287,6 +308,9 @@ fn computer_overlay_stop(app: AppHandle, state: State<'_, OverlayState>) -> Resu
         "gatita-overlay-state",
         serde_json::json!({ "active": false }),
     );
+    if let Some(ov) = app.get_webview_window("computer-overlay") {
+        let _ = ov.eval("window.__gatitaOverlay && window.__gatitaOverlay.setState({ active: false });");
+    }
 
     let app_clone = app.clone();
     std::thread::spawn(move || {
@@ -302,8 +326,16 @@ fn computer_overlay_stop(app: AppHandle, state: State<'_, OverlayState>) -> Resu
 }
 
 #[tauri::command]
-fn computer_overlay_event(app: AppHandle, payload: serde_json::Value) -> Result<(), String> {
-    let _ = app.emit("gatita-overlay-event", payload);
+async fn computer_overlay_event(app: AppHandle, payload: serde_json::Value) -> Result<(), String> {
+    let _ = app.emit("gatita-overlay-event", &payload);
+    if let Some(ov) = app.get_webview_window("computer-overlay") {
+        if let Ok(serialized) = serde_json::to_string(&payload) {
+            let _ = ov.eval(format!(
+                "window.__gatitaOverlay && window.__gatitaOverlay.handleEvent({});",
+                serialized
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -354,6 +386,7 @@ pub fn run() {
                             serde_json::json!({ "active": false, "cancelled": true }),
                         );
                         if let Some(ov) = app.get_webview_window("computer-overlay") {
+                            let _ = ov.eval("window.__gatitaOverlay && window.__gatitaOverlay.setState({ active: false, cancelled: true });");
                             let _ = ov.hide();
                         }
                         let _ = app.emit(
@@ -406,6 +439,7 @@ pub fn run() {
             }
 
             let window = builder.build()?;
+            let _ = ensure_overlay_window(app.handle());
 
             let script = resolve_backend_script(app);
             match spawn_backend(script) {

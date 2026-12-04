@@ -1470,9 +1470,59 @@ async function openUsageModal() {
   }
 }
 
+function tauriInvoke() {
+  return window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke || null;
+}
+
+let computerOverlayActive = false;
+let overlayPreviewTimers = [];
+
+function clearOverlayPreviewTimers() {
+  for (const id of overlayPreviewTimers) clearTimeout(id);
+  overlayPreviewTimers = [];
+}
+
+async function previewComputerOverlay() {
+  const invoke = tauriInvoke();
+  if (!invoke) {
+    showToast('Overlay preview is only available inside the desktop app.', 'warning');
+    return;
+  }
+  clearOverlayPreviewTimers();
+  try {
+    computerOverlayActive = true;
+    await invoke('computer_overlay_start');
+    showToast('Overlay preview running — press Esc anytime to cancel.', 'warning');
+    const step = (delayMs, payload) => {
+      const tid = setTimeout(() => {
+        if (!computerOverlayActive) return;
+        invoke('computer_overlay_event', { payload }).catch(() => {});
+      }, delayMs);
+      overlayPreviewTimers.push(tid);
+    };
+    step(120, { type: 'status', label: 'Previewing overlay' });
+    step(260, { type: 'move', nx: 280, ny: 340, durationMs: 420 });
+    step(820, { type: 'click', nx: 280, ny: 340, button: 'left', count: 1 });
+    step(1180, { type: 'drag', fromNx: 280, fromNy: 340, toNx: 680, toNy: 560, durationMs: 650 });
+    step(2050, { type: 'move', nx: 520, ny: 460, durationMs: 420 });
+    step(2620, { type: 'key', keys: 'CMD+L' });
+    const stopTid = setTimeout(() => {
+      if (!computerOverlayActive) return;
+      computerOverlayActive = false;
+      invoke('computer_overlay_stop').catch(() => {});
+    }, 3400);
+    overlayPreviewTimers.push(stopTid);
+  } catch (err) {
+    computerOverlayActive = false;
+    console.error('Overlay preview failed:', err);
+    showToast(`Overlay error: ${err?.message || err}`, 'danger');
+  }
+}
+
 function openComputerModal() {
   const on = Boolean(state.config.computerUse);
   const avail = Boolean(state.computerAvailable);
+  const inTauri = Boolean(tauriInvoke());
   const isMac = state.platform === 'darwin' || document.body.classList.contains('platform-macos');
   const isLinux = state.platform === 'linux' || document.body.classList.contains('platform-linux');
   const platformNote = isMac
@@ -1480,6 +1530,15 @@ function openComputerModal() {
     : isLinux
       ? '<div class="setting-detail">• <b>Linux tools:</b> Uses <code>scrot</code>/<code>maim</code> + <code>xdotool</code> on X11, or <code>grim</code> + <code>ydotool</code> on Wayland.</div>'
       : '';
+  const overlayRowHtml = inTauri ? `
+      <div class="modal-divider"></div>
+      <div class="setting-row static">
+        <div>
+          <div class="setting-label">Screen overlay &amp; Gatita cursor</div>
+          <div class="setting-detail">Preview the subtle orange edge vignette, smoothly interpolated Gatita pointer, and global <code>Esc</code> cancel</div>
+        </div>
+        <button class="btn" id="compTestOverlayBtn" type="button">Test overlay</button>
+      </div>` : '';
   openModal({
     title: 'Computer Use',
     subtitle: avail ? (on ? 'enabled' : 'disabled') : 'unavailable',
@@ -1487,26 +1546,30 @@ function openComputerModal() {
       <div class="setting-row ${avail ? '' : 'static'}" id="compToggleRow">
         <div>
           <div class="setting-label">Desktop control</div>
-          <div class="setting-detail">${avail ? 'Dedicated server computer-use specialist model orchestrating high-res screenshots, 0–1000 rulers, zoom regions, shortcuts, and timed sequences' : 'Computer use helper is unavailable on this system'}</div>
+          <div class="setting-detail">${avail ? 'Dedicated server computer-use specialist model orchestrating high-res screenshots, 0–1000 rulers, zoom regions, app focusing, and gestures' : 'Computer use helper is unavailable on this system'}</div>
         </div>
         ${avail ? `<span class="switch ${on ? 'on' : ''}"></span>` : '<span class="badge badge-off">Unavailable</span>'}
-      </div>
+      </div>${overlayRowHtml}
       <div class="modal-divider"></div>
       <div class="setting-row static" style="flex-direction:column;align-items:flex-start;gap:6px;">
         <div class="setting-label">Capabilities</div>
         <div class="setting-detail">• <b>Orchestrator &amp; specialist:</b> Your active model plans and communicates with the dedicated desktop specialist via <code>computer_use</code>.</div>
         <div class="setting-detail">• <b>All screen sizes &amp; DPI:</b> High-res screenshots with non-occluding <code>0–1000</code> 4-edge rulers, zoom regions, and multi-monitor/Retina awareness.</div>
-        <div class="setting-detail">• <b>Timed input sequences:</b> Chain clicks, OS shortcuts (<code>CMD+L</code> / <code>CTRL+S</code> / <code>WIN+R</code>), typing, and waits in one step.</div>
+        <div class="setting-detail">• <b>App targeting &amp; gestures:</b> Focus/open specific apps cleanly, plus smooth drag, swipe, and waypoint gestures with user cursor preservation.</div>
         ${platformNote}
       </div>
       <div class="modal-divider"></div>
       <div class="setting-row static" style="flex-direction:column;align-items:flex-start;gap:6px;">
         <div class="setting-label">Safety</div>
-        <div class="setting-detail">Every computer action asks for your explicit approval before executing unless you allow the <code>computer</code> group in Tool Approvals.</div>
+        <div class="setting-detail">Every computer action asks for your explicit approval before executing unless you allow the <code>computer</code> group in Tool Approvals. Press <code>Esc</code> anytime to cancel active control.</div>
       </div>
     `,
     footer: 'Click toggle to enable/disable · Esc to close',
     onBind: (body, signal) => {
+      $('compTestOverlayBtn')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        previewComputerOverlay();
+      }, { signal });
       if (!avail) return;
       $('compToggleRow')?.addEventListener('click', async () => {
         try {
@@ -2320,8 +2383,12 @@ async function handleSlashCommand(raw) {
         openComputerModal();
         return true;
       }
+      if (argLower === 'test' || argLower === 'overlay') {
+        await previewComputerOverlay();
+        return true;
+      }
       if (argLower !== 'on' && argLower !== 'off') {
-        showToast('Use /computer on, /computer off, or /computer status.', 'warning');
+        showToast('Use /computer on, /computer off, /computer test, or /computer status.', 'warning');
         return true;
       }
       try {
@@ -2657,17 +2724,33 @@ function connectEvents() {
     if (ev.message) setFlash(ev.message);
   });
   on('computer_activity', (ev) => {
-    const invoke = window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke;
+    const invoke = tauriInvoke();
     if (!invoke || !ev || typeof ev !== 'object') return;
     if (ev.type === 'active') {
-      invoke(ev.active ? 'computer_overlay_start' : 'computer_overlay_stop').catch(() => {});
+      const nextActive = Boolean(ev.active);
+      computerOverlayActive = nextActive;
+      if (!nextActive) clearOverlayPreviewTimers();
+      invoke(nextActive ? 'computer_overlay_start' : 'computer_overlay_stop').catch((err) => {
+        console.error('computer_overlay state error:', err);
+        if (nextActive) showToast(`Overlay error: ${err?.message || err}`, 'danger');
+      });
       return;
     }
     if (ev.type === 'suppress_esc') {
-      invoke('computer_overlay_suppress_esc', { durationMs: Number(ev.durationMs) || 500 }).catch(() => {});
+      invoke('computer_overlay_suppress_esc', { durationMs: Number(ev.durationMs) || 500 }).catch((err) => {
+        console.error('computer_overlay_suppress_esc error:', err);
+      });
       return;
     }
-    invoke('computer_overlay_event', { payload: ev }).catch(() => {});
+    if (!computerOverlayActive) {
+      computerOverlayActive = true;
+      invoke('computer_overlay_start').catch((err) => {
+        console.error('computer_overlay_start auto error:', err);
+      });
+    }
+    invoke('computer_overlay_event', { payload: ev }).catch((err) => {
+      console.error('computer_overlay_event error:', err);
+    });
   });
   on('error', (ev) => {
     showToast(ev.message || 'Gatita encountered an error.', 'danger');
@@ -2678,6 +2761,11 @@ function connectEvents() {
     state.pendingApproval = null;
     state.pendingAsk = null;
     state.steeringCount = 0;
+    if (computerOverlayActive) {
+      computerOverlayActive = false;
+      clearOverlayPreviewTimers();
+      tauriInvoke()?.('computer_overlay_stop')?.catch?.(() => {});
+    }
     if (ev?.pendingPlan !== undefined) state.pendingPlan = ev.pendingPlan;
     state.stream = { text: '', reasoning: '', tools: [] };
     stopElapsedTimer();
@@ -3265,9 +3353,13 @@ function initWindowControls() {
   const tauriListen = window.__TAURI__?.event?.listen;
   if (tauriListen) {
     tauriListen('gatita-computer-cancel', () => {
+      computerOverlayActive = false;
+      clearOverlayPreviewTimers();
       if (state.running) {
         stopRun().catch(() => {});
         showToast('Computer use cancelled (Esc).', 'warning');
+      } else {
+        showToast('Overlay cancelled (Esc).', 'warning');
       }
       invoke?.('computer_overlay_stop')?.catch?.(() => {});
     });
