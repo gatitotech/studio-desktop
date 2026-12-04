@@ -1301,6 +1301,9 @@ function parseRegionRef(region, { cols = DEFAULT_GRID_COLS, rows = DEFAULT_GRID_
   }
   return { nx0, ny0, nx1, ny1 };
 }
+function isFiniteCoord(value) {
+  return value !== null && value !== void 0 && value !== "" && typeof value !== "boolean" && Number.isFinite(Number(value));
+}
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
 }
@@ -1316,6 +1319,9 @@ function resolvePoint(target = {}, frame = {}) {
   let nx;
   let ny;
   let via;
+  const hasNorm = isFiniteCoord(target.nx) && isFiniteCoord(target.ny);
+  const hasPixel = isFiniteCoord(target.x) && isFiniteCoord(target.y);
+  const normIsSuspiciousZero = hasNorm && hasPixel && Number(target.nx) === 0 && Number(target.ny) === 0 && (Number(target.x) !== 0 || Number(target.y) !== 0);
   if (target.cell != null && String(target.cell).trim() !== "") {
     if (width <= 0 || height <= 0) {
       throw new ToolError("computer_no_frame", "Screen dimensions are unavailable to resolve grid cell.");
@@ -1326,7 +1332,7 @@ function resolvePoint(target = {}, frame = {}) {
     rawX = Math.round(left + nx / 1e3 * width);
     rawY = Math.round(top + ny / 1e3 * height);
     via = "cell";
-  } else if (target.nx != null && target.ny != null && Number.isFinite(Number(target.nx)) && Number.isFinite(Number(target.ny))) {
+  } else if (hasNorm && !normIsSuspiciousZero) {
     if (width <= 0 || height <= 0) {
       throw new ToolError("computer_no_frame", "Screen dimensions are unavailable to resolve normalized coordinates.");
     }
@@ -1335,7 +1341,7 @@ function resolvePoint(target = {}, frame = {}) {
     rawX = Math.round(left + nx / 1e3 * width);
     rawY = Math.round(top + ny / 1e3 * height);
     via = "norm";
-  } else if (target.x != null && target.y != null && Number.isFinite(Number(target.x)) && Number.isFinite(Number(target.y))) {
+  } else if (hasPixel) {
     rawX = Math.round(Number(target.x));
     rawY = Math.round(Number(target.y));
     nx = width > 0 ? clamp((rawX - left) / width * 1e3, 0, 1e3) : null;
@@ -1385,10 +1391,10 @@ function resolveCropPixels(regionBox, parentBounds) {
 }
 function formatTargetBrief(step = {}) {
   if (step.cell) return String(step.cell);
-  if (step.nx != null && step.ny != null && Number.isFinite(Number(step.nx)) && Number.isFinite(Number(step.ny))) {
+  if (isFiniteCoord(step.nx) && isFiniteCoord(step.ny)) {
     return `${Math.round(Number(step.nx))},${Math.round(Number(step.ny))}n`;
   }
-  if (step.x != null && step.y != null && Number.isFinite(Number(step.x)) && Number.isFinite(Number(step.y))) {
+  if (isFiniteCoord(step.x) && isFiniteCoord(step.y)) {
     return `${Math.round(Number(step.x))},${Math.round(Number(step.y))}`;
   }
   return "";
@@ -1398,6 +1404,12 @@ function formatStepSummary(step = {}) {
   switch (action) {
     case "screenshot":
       return step.region ? `screenshot (${typeof step.region === "string" ? step.region : "region"})` : "screenshot";
+    case "list_apps":
+      return "list apps";
+    case "focus_app":
+      return `focus ${String(step.app || "app").trim()}`;
+    case "open_app":
+      return `open ${String(step.app || step.url || "app").trim()}`;
     case "click": {
       const count = Number(step.count) || (step.doubleClick ? 2 : 1);
       const kind = count === 3 ? "triple-click" : count === 2 ? "double-click" : step.button && step.button !== "left" ? `${step.button}-click` : "click";
@@ -1413,6 +1425,12 @@ function formatStepSummary(step = {}) {
       const to = formatTargetBrief({ cell: step.toCell, nx: step.toNx, ny: step.toNy, x: step.toX, y: step.toY });
       return `drag ${from || "?"} \u2192 ${to || "?"}`;
     }
+    case "gesture": {
+      const count = Array.isArray(step.points) ? step.points.length : 0;
+      return `gesture (${count} pts)`;
+    }
+    case "swipe":
+      return `swipe ${String(step.direction || "up").trim()}`;
     case "scroll": {
       const clicks = Math.trunc(Number(step.clicks) || 0);
       const dir = step.horizontal ? clicks >= 0 ? "right" : "left" : clicks >= 0 ? "up" : "down";
@@ -3671,364 +3689,369 @@ function createComputerAgentManager({ computer, config, api = null, getApi = nul
     let turnSteps = 0;
     let emptyRetries = 0;
     session.status = "running";
-    while (turnSteps < limit) {
-      if (signal?.aborted) {
-        session.status = "aborted";
-        session.updatedAt = Date.now();
-        throw new ToolError("aborted", "Computer use task was cancelled.");
-      }
-      turnSteps += 1;
-      session.steps += 1;
-      session.updatedAt = Date.now();
-      const prunedMessages = pruneScreenshotHistory(session.messages, DEFAULT_MAX_SCREENSHOTS_IN_HISTORY);
-      let streamResult;
-      try {
-        streamResult = await activeApi.streamComputerChat({
-          messages: prunedMessages,
-          tools: workerToolDefs,
-          sessionId: session.chatId || session.id,
-          signal,
-          timeoutMs: chatTimeoutMsFromConfig(config),
-          onEvent: (event, data) => {
-            if (event === "notice" && data?.message) {
-              emitSafe(onEvent, { type: "notice", message: String(data.message), code: data.code });
-            }
-          }
-        });
-      } catch (error) {
-        if (error?.code === "aborted" || signal?.aborted) {
+    try {
+      computer.setActive?.(true, { sessionId: session.id, task: session.task });
+      while (turnSteps < limit) {
+        if (signal?.aborted) {
           session.status = "aborted";
           session.updatedAt = Date.now();
           throw new ToolError("aborted", "Computer use task was cancelled.");
         }
-        session.status = "failed";
+        turnSteps += 1;
+        session.steps += 1;
         session.updatedAt = Date.now();
-        throw new ToolError(
-          String(error?.code || "computer_failed"),
-          String(error?.message || "The computer-use model failed to respond.")
-        );
-      }
-      addUsage(session.totalUsage, streamResult?.usage);
-      addUsage(turnUsage, streamResult?.usage);
-      if (streamResult?.usage) {
-        emitSafe(onEvent, {
-          type: "computer_usage",
-          sessionId: session.id,
-          usage: streamResult.usage,
-          totals: { ...session.totalUsage }
-        });
-      }
-      const toolCalls = Array.isArray(streamResult?.toolCalls) ? streamResult.toolCalls : [];
-      const assistantMsg = {
-        role: "assistant",
-        content: streamResult?.text || (toolCalls.length ? "" : "")
-      };
-      if (toolCalls.length) assistantMsg.tool_calls = toolCalls;
-      if (assistantMsg.content || assistantMsg.tool_calls) {
-        session.messages.push(assistantMsg);
-      }
-      if (!toolCalls.length) {
-        const text = String(streamResult?.text || "").trim();
-        if (!text) {
-          if (emptyRetries < 1) {
-            emptyRetries += 1;
-            session.messages.push({
-              role: "user",
-              content: "Call a tool (`computer`, `ask_parent`, or `finish_task`) rather than returning an empty reply."
-            });
-            continue;
+        const prunedMessages = pruneScreenshotHistory(session.messages, DEFAULT_MAX_SCREENSHOTS_IN_HISTORY);
+        let streamResult;
+        try {
+          streamResult = await activeApi.streamComputerChat({
+            messages: prunedMessages,
+            tools: workerToolDefs,
+            sessionId: session.chatId || session.id,
+            signal,
+            timeoutMs: chatTimeoutMsFromConfig(config),
+            onEvent: (event, data) => {
+              if (event === "notice" && data?.message) {
+                emitSafe(onEvent, { type: "notice", message: String(data.message), code: data.code });
+              }
+            }
+          });
+        } catch (error) {
+          if (error?.code === "aborted" || signal?.aborted) {
+            session.status = "aborted";
+            session.updatedAt = Date.now();
+            throw new ToolError("aborted", "Computer use task was cancelled.");
           }
           session.status = "failed";
-          session.lastSummary = "Computer specialist returned an empty response.";
           session.updatedAt = Date.now();
-          const payload3 = {
-            status: "failed",
+          throw new ToolError(
+            String(error?.code || "computer_failed"),
+            String(error?.message || "The computer-use model failed to respond.")
+          );
+        }
+        addUsage(session.totalUsage, streamResult?.usage);
+        addUsage(turnUsage, streamResult?.usage);
+        if (streamResult?.usage) {
+          emitSafe(onEvent, {
+            type: "computer_usage",
+            sessionId: session.id,
+            usage: streamResult.usage,
+            totals: { ...session.totalUsage }
+          });
+        }
+        const toolCalls = Array.isArray(streamResult?.toolCalls) ? streamResult.toolCalls : [];
+        const assistantMsg = {
+          role: "assistant",
+          content: streamResult?.text || (toolCalls.length ? "" : "")
+        };
+        if (toolCalls.length) assistantMsg.tool_calls = toolCalls;
+        if (assistantMsg.content || assistantMsg.tool_calls) {
+          session.messages.push(assistantMsg);
+        }
+        if (!toolCalls.length) {
+          const text = String(streamResult?.text || "").trim();
+          if (!text) {
+            if (emptyRetries < 1) {
+              emptyRetries += 1;
+              session.messages.push({
+                role: "user",
+                content: "Call a tool (`computer`, `ask_parent`, or `finish_task`) rather than returning an empty reply."
+              });
+              continue;
+            }
+            session.status = "failed";
+            session.lastSummary = "Computer specialist returned an empty response.";
+            session.updatedAt = Date.now();
+            const payload3 = {
+              status: "failed",
+              session_id: session.id,
+              summary: session.lastSummary,
+              steps: session.steps,
+              progress: [...session.progress]
+            };
+            return {
+              title: "Computer task failed",
+              output: buildPayloadOutput(payload3),
+              isError: true,
+              images: session.lastScreenshot ? [session.lastScreenshot] : [],
+              meta: { sessionId: session.id, status: session.status, steps: turnSteps, usage: turnUsage }
+            };
+          }
+          session.status = "completed";
+          session.lastSummary = text;
+          session.updatedAt = Date.now();
+          const payload2 = {
+            status: "completed",
             session_id: session.id,
-            summary: session.lastSummary,
+            summary: text,
             steps: session.steps,
             progress: [...session.progress]
           };
           return {
-            title: "Computer task failed",
-            output: buildPayloadOutput(payload3),
-            isError: true,
+            title: "Computer task completed",
+            output: buildPayloadOutput(payload2),
             images: session.lastScreenshot ? [session.lastScreenshot] : [],
             meta: { sessionId: session.id, status: session.status, steps: turnSteps, usage: turnUsage }
           };
         }
-        session.status = "completed";
-        session.lastSummary = text;
-        session.updatedAt = Date.now();
-        const payload2 = {
-          status: "completed",
-          session_id: session.id,
-          summary: text,
-          steps: session.steps,
-          progress: [...session.progress]
-        };
-        return {
-          title: "Computer task completed",
-          output: buildPayloadOutput(payload2),
-          images: session.lastScreenshot ? [session.lastScreenshot] : [],
-          meta: { sessionId: session.id, status: session.status, steps: turnSteps, usage: turnUsage }
-        };
-      }
-      emptyRetries = 0;
-      const queuedImageUrls = [];
-      for (let idx = 0; idx < toolCalls.length; idx += 1) {
-        const call = toolCalls[idx];
-        const callId = String(call.id || randomId("cu_call"));
-        const name = String(call.function?.name || "");
-        const parsedArgs = safeParseJson(call.function?.arguments);
-        if (!parsedArgs) {
-          session.messages.push({
-            role: "tool",
-            tool_call_id: callId,
-            content: "Error: Tool call arguments were not valid JSON."
-          });
-          continue;
-        }
-        if (name === "report_progress") {
-          const msg = String(parsedArgs.message || "").trim();
-          if (msg) {
-            session.progress.push(msg);
-            if (session.progress.length > 30) session.progress.shift();
-            emitSafe(onEvent, {
-              type: "notice",
-              message: `Computer specialist: ${truncate(msg, 180)}`,
-              sessionId: session.id
-            });
-          }
-          session.messages.push({
-            role: "tool",
-            tool_call_id: callId,
-            content: "Progress recorded. Continue."
-          });
-          continue;
-        }
-        if (name === "ask_parent") {
-          const question = String(parsedArgs.question || "").trim() || "Need input from the parent orchestrator.";
-          const reason = String(parsedArgs.reason || "").trim();
-          const options = Array.isArray(parsedArgs.options) ? parsedArgs.options.map((item) => String(item || "").trim()).filter(Boolean).slice(0, 10) : [];
-          const includeShot = parsedArgs.include_screenshot !== false;
-          session.status = "waiting_parent";
-          session.pendingParentCall = {
-            toolCallId: callId,
-            question,
-            reason,
-            options,
-            askedAt: Date.now()
-          };
-          session.pendingDeferredCalls = toolCalls.slice(idx + 1).map((trailing, offset) => String(trailing.id || randomId(`cu_defer_${offset}`)));
-          session.pendingQueuedImages = queuedImageUrls;
-          session.updatedAt = Date.now();
-          emitSafe(onEvent, {
-            type: "notice",
-            message: `Computer specialist asked parent: ${truncate(question, 160)}`,
-            sessionId: session.id
-          });
-          const payload2 = {
-            status: "needs_parent_input",
-            session_id: session.id,
-            question,
-            ...reason ? { reason } : {},
-            ...options.length ? { options } : {},
-            steps: session.steps,
-            progress: [...session.progress],
-            next: `Call computer_use with action="reply", session_id="${session.id}", and your response in message.`
-          };
-          return {
-            title: "Computer specialist asked parent",
-            output: buildPayloadOutput(payload2),
-            images: includeShot && session.lastScreenshot ? [session.lastScreenshot] : [],
-            meta: {
-              sessionId: session.id,
-              status: session.status,
-              steps: turnSteps,
-              usage: turnUsage,
-              needsParentInput: true
-            }
-          };
-        }
-        if (name === "finish_task") {
-          const status = ["completed", "blocked", "failed"].includes(parsedArgs.status) ? parsedArgs.status : "completed";
-          const summary = String(parsedArgs.summary || "").trim() || `Computer task ${status}.`;
-          const includeShot = parsedArgs.include_screenshot !== false;
-          session.messages.push({
-            role: "tool",
-            tool_call_id: callId,
-            content: "Task finished."
-          });
-          for (let restIdx = idx + 1; restIdx < toolCalls.length; restIdx += 1) {
-            const trailingId = String(toolCalls[restIdx]?.id || randomId(`cu_skip_${restIdx}`));
-            session.messages.push({
-              role: "tool",
-              tool_call_id: trailingId,
-              content: "Skipped after finish_task."
-            });
-          }
-          session.status = status;
-          session.lastSummary = summary;
-          session.pendingParentCall = null;
-          session.pendingDeferredCalls = [];
-          session.updatedAt = Date.now();
-          const payload2 = {
-            status,
-            session_id: session.id,
-            summary,
-            ...parsedArgs.extracted_data !== void 0 ? { extracted_data: parsedArgs.extracted_data } : {},
-            steps: session.steps,
-            progress: [...session.progress]
-          };
-          return {
-            title: status === "completed" ? "Computer task completed" : status === "blocked" ? "Computer task blocked" : "Computer task failed",
-            output: buildPayloadOutput(payload2),
-            isError: status === "failed",
-            images: includeShot && session.lastScreenshot ? [session.lastScreenshot] : [],
-            meta: { sessionId: session.id, status, steps: turnSteps, usage: turnUsage }
-          };
-        }
-        if (name === "computer") {
-          const summary = summarizeComputerArgs(parsedArgs);
-          const subCall = {
-            id: randomId("cu_step"),
-            type: "function",
-            function: {
-              name: "computer",
-              arguments: String(call.function?.arguments || "{}")
-            }
-          };
-          let approved = true;
-          if (!config?.autoApprove?.computer) {
-            if (typeof approve === "function") {
-              approved = await approve({
-                tool: "computer",
-                group: "computer",
-                args: parsedArgs,
-                summary,
-                callId: subCall.id
-              });
-            } else {
-              approved = false;
-            }
-          }
-          if (!approved) {
-            const denialText = 'The user denied this computer action. Do not retry it; call ask_parent or finish_task with status="blocked".';
+        emptyRetries = 0;
+        const queuedImageUrls = [];
+        for (let idx = 0; idx < toolCalls.length; idx += 1) {
+          const call = toolCalls[idx];
+          const callId = String(call.id || randomId("cu_call"));
+          const name = String(call.function?.name || "");
+          const parsedArgs = safeParseJson(call.function?.arguments);
+          if (!parsedArgs) {
             session.messages.push({
               role: "tool",
               tool_call_id: callId,
-              content: denialText
+              content: "Error: Tool call arguments were not valid JSON."
             });
+            continue;
+          }
+          if (name === "report_progress") {
+            const msg = String(parsedArgs.message || "").trim();
+            if (msg) {
+              session.progress.push(msg);
+              if (session.progress.length > 30) session.progress.shift();
+              emitSafe(onEvent, {
+                type: "notice",
+                message: `Computer specialist: ${truncate(msg, 180)}`,
+                sessionId: session.id
+              });
+            }
+            session.messages.push({
+              role: "tool",
+              tool_call_id: callId,
+              content: "Progress recorded. Continue."
+            });
+            continue;
+          }
+          if (name === "ask_parent") {
+            const question = String(parsedArgs.question || "").trim() || "Need input from the parent orchestrator.";
+            const reason = String(parsedArgs.reason || "").trim();
+            const options = Array.isArray(parsedArgs.options) ? parsedArgs.options.map((item) => String(item || "").trim()).filter(Boolean).slice(0, 10) : [];
+            const includeShot = parsedArgs.include_screenshot !== false;
+            session.status = "waiting_parent";
+            session.pendingParentCall = {
+              toolCallId: callId,
+              question,
+              reason,
+              options,
+              askedAt: Date.now()
+            };
+            session.pendingDeferredCalls = toolCalls.slice(idx + 1).map((trailing, offset) => String(trailing.id || randomId(`cu_defer_${offset}`)));
+            session.pendingQueuedImages = queuedImageUrls;
+            session.updatedAt = Date.now();
+            emitSafe(onEvent, {
+              type: "notice",
+              message: `Computer specialist asked parent: ${truncate(question, 160)}`,
+              sessionId: session.id
+            });
+            const payload2 = {
+              status: "needs_parent_input",
+              session_id: session.id,
+              question,
+              ...reason ? { reason } : {},
+              ...options.length ? { options } : {},
+              steps: session.steps,
+              progress: [...session.progress],
+              next: `Call computer_use with action="reply", session_id="${session.id}", and your response in message.`
+            };
+            return {
+              title: "Computer specialist asked parent",
+              output: buildPayloadOutput(payload2),
+              images: includeShot && session.lastScreenshot ? [session.lastScreenshot] : [],
+              meta: {
+                sessionId: session.id,
+                status: session.status,
+                steps: turnSteps,
+                usage: turnUsage,
+                needsParentInput: true
+              }
+            };
+          }
+          if (name === "finish_task") {
+            const status = ["completed", "blocked", "failed"].includes(parsedArgs.status) ? parsedArgs.status : "completed";
+            const summary = String(parsedArgs.summary || "").trim() || `Computer task ${status}.`;
+            const includeShot = parsedArgs.include_screenshot !== false;
+            session.messages.push({
+              role: "tool",
+              tool_call_id: callId,
+              content: "Task finished."
+            });
+            for (let restIdx = idx + 1; restIdx < toolCalls.length; restIdx += 1) {
+              const trailingId = String(toolCalls[restIdx]?.id || randomId(`cu_skip_${restIdx}`));
+              session.messages.push({
+                role: "tool",
+                tool_call_id: trailingId,
+                content: "Skipped after finish_task."
+              });
+            }
+            session.status = status;
+            session.lastSummary = summary;
+            session.pendingParentCall = null;
+            session.pendingDeferredCalls = [];
+            session.updatedAt = Date.now();
+            const payload2 = {
+              status,
+              session_id: session.id,
+              summary,
+              ...parsedArgs.extracted_data !== void 0 ? { extracted_data: parsedArgs.extracted_data } : {},
+              steps: session.steps,
+              progress: [...session.progress]
+            };
+            return {
+              title: status === "completed" ? "Computer task completed" : status === "blocked" ? "Computer task blocked" : "Computer task failed",
+              output: buildPayloadOutput(payload2),
+              isError: status === "failed",
+              images: includeShot && session.lastScreenshot ? [session.lastScreenshot] : [],
+              meta: { sessionId: session.id, status, steps: turnSteps, usage: turnUsage }
+            };
+          }
+          if (name === "computer") {
+            const summary = summarizeComputerArgs(parsedArgs);
+            const subCall = {
+              id: randomId("cu_step"),
+              type: "function",
+              function: {
+                name: "computer",
+                arguments: String(call.function?.arguments || "{}")
+              }
+            };
+            let approved = true;
+            if (!config?.autoApprove?.computer) {
+              if (typeof approve === "function") {
+                approved = await approve({
+                  tool: "computer",
+                  group: "computer",
+                  args: parsedArgs,
+                  summary,
+                  callId: subCall.id
+                });
+              } else {
+                approved = false;
+              }
+            }
+            if (!approved) {
+              const denialText = 'The user denied this computer action. Do not retry it; call ask_parent or finish_task with status="blocked".';
+              session.messages.push({
+                role: "tool",
+                tool_call_id: callId,
+                content: denialText
+              });
+              emitSafe(onEvent, {
+                type: "tool_result",
+                call: subCall,
+                tool: "computer",
+                result: { ok: false, isError: true, output: denialText, title: "Denied computer", tool: "computer" },
+                durationMs: 0,
+                subagent: "gatita-computer",
+                sessionId: session.id
+              });
+              continue;
+            }
+            emitSafe(onEvent, {
+              type: "tool_start",
+              call: subCall,
+              tool: "computer",
+              args: parsedArgs,
+              summary,
+              subagent: "gatita-computer",
+              sessionId: session.id
+            });
+            const stepStarted = Date.now();
+            let stepResult;
+            try {
+              const rawResult = await computerTool.execute(parsedArgs);
+              stepResult = {
+                ok: !rawResult?.isError,
+                isError: Boolean(rawResult?.isError),
+                output: String(rawResult?.output || ""),
+                title: rawResult?.title || "computer",
+                images: Array.isArray(rawResult?.images) ? rawResult.images : [],
+                meta: rawResult?.meta,
+                tool: "computer"
+              };
+            } catch (error) {
+              stepResult = {
+                ok: false,
+                isError: true,
+                output: `Error: ${error?.publicMessage || error?.message || "Computer action failed."}`,
+                title: `Failed ${parsedArgs.action || "computer"}`,
+                images: [],
+                tool: "computer"
+              };
+            }
+            const durationMs = Date.now() - stepStarted;
             emitSafe(onEvent, {
               type: "tool_result",
               call: subCall,
               tool: "computer",
-              result: { ok: false, isError: true, output: denialText, title: "Denied computer", tool: "computer" },
-              durationMs: 0,
+              result: stepResult,
+              durationMs,
               subagent: "gatita-computer",
               sessionId: session.id
             });
+            session.messages.push({
+              role: "tool",
+              tool_call_id: callId,
+              content: stepResult.output || (stepResult.ok ? "Done." : "Error.")
+            });
+            if (Array.isArray(stepResult.images) && stepResult.images.length) {
+              const validImages = stepResult.images.filter((img) => typeof img?.dataUrl === "string" && img.dataUrl.startsWith("data:image/"));
+              if (validImages.length) {
+                const latest = validImages[validImages.length - 1];
+                session.lastScreenshot = { dataUrl: latest.dataUrl, mediaType: latest.mediaType || "image/png" };
+                for (const img of validImages) {
+                  queuedImageUrls.push({
+                    url: img.dataUrl,
+                    note: stepResult.output || ""
+                  });
+                }
+              }
+            }
             continue;
           }
-          emitSafe(onEvent, {
-            type: "tool_start",
-            call: subCall,
-            tool: "computer",
-            args: parsedArgs,
-            summary,
-            subagent: "gatita-computer",
-            sessionId: session.id
-          });
-          const stepStarted = Date.now();
-          let stepResult;
-          try {
-            const rawResult = await computerTool.execute(parsedArgs);
-            stepResult = {
-              ok: !rawResult?.isError,
-              isError: Boolean(rawResult?.isError),
-              output: String(rawResult?.output || ""),
-              title: rawResult?.title || "computer",
-              images: Array.isArray(rawResult?.images) ? rawResult.images : [],
-              meta: rawResult?.meta,
-              tool: "computer"
-            };
-          } catch (error) {
-            stepResult = {
-              ok: false,
-              isError: true,
-              output: `Error: ${error?.publicMessage || error?.message || "Computer action failed."}`,
-              title: `Failed ${parsedArgs.action || "computer"}`,
-              images: [],
-              tool: "computer"
-            };
-          }
-          const durationMs = Date.now() - stepStarted;
-          emitSafe(onEvent, {
-            type: "tool_result",
-            call: subCall,
-            tool: "computer",
-            result: stepResult,
-            durationMs,
-            subagent: "gatita-computer",
-            sessionId: session.id
-          });
           session.messages.push({
             role: "tool",
             tool_call_id: callId,
-            content: stepResult.output || (stepResult.ok ? "Done." : "Error.")
+            content: `Error: Unknown tool "${name}". Only computer, report_progress, ask_parent, and finish_task are available.`
           });
-          if (Array.isArray(stepResult.images) && stepResult.images.length) {
-            const validImages = stepResult.images.filter((img) => typeof img?.dataUrl === "string" && img.dataUrl.startsWith("data:image/"));
-            if (validImages.length) {
-              const latest = validImages[validImages.length - 1];
-              session.lastScreenshot = { dataUrl: latest.dataUrl, mediaType: latest.mediaType || "image/png" };
-              for (const img of validImages) {
-                queuedImageUrls.push({
-                  url: img.dataUrl,
-                  note: stepResult.output || ""
-                });
-              }
-            }
-          }
-          continue;
         }
-        session.messages.push({
-          role: "tool",
-          tool_call_id: callId,
-          content: `Error: Unknown tool "${name}". Only computer, report_progress, ask_parent, and finish_task are available.`
-        });
+        if (queuedImageUrls.length) {
+          const lastNote = queuedImageUrls[queuedImageUrls.length - 1]?.note;
+          const headerText = lastNote ? `Latest screenshot (${lastNote}). Read exact nx/ny from the 4-edge 100..900 rulers; zoom with region if the target is small or crowded.` : "Latest screenshot from computer tool. Inspect it carefully before your next action.";
+          session.messages.push({
+            role: "user",
+            content: [
+              { type: "text", text: headerText },
+              ...queuedImageUrls.map((img) => ({
+                type: "image_url",
+                image_url: { url: typeof img === "string" ? img : img.url, detail: "high" }
+              }))
+            ]
+          });
+        }
       }
-      if (queuedImageUrls.length) {
-        const lastNote = queuedImageUrls[queuedImageUrls.length - 1]?.note;
-        const headerText = lastNote ? `Latest screenshot (${lastNote}). Read exact nx/ny from the 4-edge 100..900 rulers; zoom with region if the target is small or crowded.` : "Latest screenshot from computer tool. Inspect it carefully before your next action.";
-        session.messages.push({
-          role: "user",
-          content: [
-            { type: "text", text: headerText },
-            ...queuedImageUrls.map((img) => ({
-              type: "image_url",
-              image_url: { url: typeof img === "string" ? img : img.url, detail: "high" }
-            }))
-          ]
-        });
-      }
+      session.status = "max_steps";
+      session.updatedAt = Date.now();
+      const payload = {
+        status: "max_steps",
+        session_id: session.id,
+        summary: `Reached ${limit} specialist steps in this turn without finish_task.`,
+        steps: session.steps,
+        progress: [...session.progress],
+        next: `Call computer_use with action="reply", session_id="${session.id}", and instructions (e.g. "Continue") to grant more steps.`
+      };
+      return {
+        title: `Computer task paused after ${limit} steps`,
+        output: buildPayloadOutput(payload),
+        images: session.lastScreenshot ? [session.lastScreenshot] : [],
+        meta: { sessionId: session.id, status: session.status, steps: turnSteps, usage: turnUsage }
+      };
+    } finally {
+      computer.setActive?.(false, { sessionId: session.id });
     }
-    session.status = "max_steps";
-    session.updatedAt = Date.now();
-    const payload = {
-      status: "max_steps",
-      session_id: session.id,
-      summary: `Reached ${limit} specialist steps in this turn without finish_task.`,
-      steps: session.steps,
-      progress: [...session.progress],
-      next: `Call computer_use with action="reply", session_id="${session.id}", and instructions (e.g. "Continue") to grant more steps.`
-    };
-    return {
-      title: `Computer task paused after ${limit} steps`,
-      output: buildPayloadOutput(payload),
-      images: session.lastScreenshot ? [session.lastScreenshot] : [],
-      meta: { sessionId: session.id, status: session.status, steps: turnSteps, usage: turnUsage }
-    };
   }
   return {
     async runTask({
@@ -4319,17 +4342,63 @@ function encodeImageDataUrl(outputPath, mediaTypeHint = "") {
 function hasAnyTarget(obj) {
   if (!obj || typeof obj !== "object") return false;
   if (obj.cell != null && String(obj.cell).trim() !== "") return true;
-  if (obj.nx != null && obj.ny != null && Number.isFinite(Number(obj.nx)) && Number.isFinite(Number(obj.ny))) return true;
-  if (obj.x != null && obj.y != null && Number.isFinite(Number(obj.x)) && Number.isFinite(Number(obj.y))) return true;
+  if (isFiniteCoord(obj.nx) && isFiniteCoord(obj.ny)) return true;
+  if (isFiniteCoord(obj.x) && isFiniteCoord(obj.y)) return true;
   return false;
+}
+function clampNorm(value) {
+  return Math.min(1e3, Math.max(0, Number(value) || 0));
 }
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
-function createComputerController({ config }) {
+function createComputerController({ config, onActivity = null }) {
   let lastFrame = null;
+  let primaryBounds = null;
   let lastClick = null;
+  let virtualCursor = null;
+  let activeCount = 0;
+  let activeApp = "";
   const currentPlatformSupported = Boolean(COMPUTER_HELPER_PATHS[process.platform]);
+  const emitActivity = (event) => {
+    if (typeof onActivity !== "function" || !event || typeof event !== "object") return;
+    try {
+      onActivity(event);
+    } catch {
+    }
+  };
+  const referenceBounds = () => primaryBounds || lastFrame || { left: 0, top: 0, width: 1920, height: 1080 };
+  const toScreenNorm = (x, y) => {
+    const b = referenceBounds();
+    const w = Math.max(1, Number(b.width) || 1920);
+    const h = Math.max(1, Number(b.height) || 1080);
+    const left = Number(b.left) || 0;
+    const top = Number(b.top) || 0;
+    return {
+      nx: Math.round(clampNorm((Number(x) - left) / w * 1e3)),
+      ny: Math.round(clampNorm((Number(y) - top) / h * 1e3))
+    };
+  };
+  const glideCursor = async (pt, durationMs = 180) => {
+    if (!pt || !Number.isFinite(Number(pt.x)) || !Number.isFinite(Number(pt.y))) return;
+    const x = Math.round(Number(pt.x));
+    const y = Math.round(Number(pt.y));
+    const prev = virtualCursor;
+    virtualCursor = { x, y };
+    const norm = toScreenNorm(x, y);
+    const dist = prev ? Math.hypot(x - prev.x, y - prev.y) : 120;
+    const dur = Math.max(60, Math.min(320, Math.round(Number(durationMs) || Math.min(260, Math.max(90, dist * 0.25)))));
+    emitActivity({ type: "move", x, y, nx: norm.nx, ny: norm.ny, durationMs: dur });
+    if (typeof onActivity === "function" && (!prev || dist > 8)) {
+      await sleep(Math.min(220, Math.max(60, dur)));
+    }
+  };
+  const suppressEscIfNeeded = async (keys) => {
+    if (/\b(ESC|ESCAPE)\b/i.test(String(keys || ""))) {
+      emitActivity({ type: "suppress_esc", durationMs: 500 });
+      if (typeof onActivity === "function") await sleep(25);
+    }
+  };
   const enabled = () => {
     const helperPath = COMPUTER_HELPER_PATHS[process.platform];
     if (!helperPath) {
@@ -4344,7 +4413,11 @@ function createComputerController({ config }) {
   };
   async function fetchInfo() {
     enabled();
-    return runPlatformHelper({ action: "info" });
+    const info = await runPlatformHelper({ action: "info" });
+    if (info?.primaryBounds?.width > 0 && info?.primaryBounds?.height > 0) {
+      primaryBounds = { ...info.primaryBounds };
+    }
+    return info;
   }
   async function ensureFrame() {
     if (lastFrame && lastFrame.width > 0 && lastFrame.height > 0) return lastFrame;
@@ -4371,6 +4444,14 @@ function createComputerController({ config }) {
       rows: Number(shot.rows) || DEFAULT_GRID_ROWS,
       isRegion
     };
+    if (!isRegion && !shot.fullScreen && lastFrame.width > 0 && lastFrame.height > 0) {
+      primaryBounds = {
+        left: lastFrame.left,
+        top: lastFrame.top,
+        width: lastFrame.width,
+        height: lastFrame.height
+      };
+    }
   }
   function activeLastClickPayload() {
     if (!lastClick) return null;
@@ -4385,7 +4466,7 @@ function createComputerController({ config }) {
     }
   }
   async function resolveStepTarget(target) {
-    if (target.cell == null && (target.nx == null || target.ny == null) && target.x != null && target.y != null && Number.isFinite(Number(target.x)) && Number.isFinite(Number(target.y)) && !lastFrame) {
+    if (target.cell == null && (!isFiniteCoord(target.nx) || !isFiniteCoord(target.ny)) && isFiniteCoord(target.x) && isFiniteCoord(target.y) && !lastFrame) {
       return { x: Math.round(Number(target.x)), y: Math.round(Number(target.y)), via: "pixel" };
     }
     const frame = await ensureFrame();
@@ -4423,6 +4504,7 @@ function createComputerController({ config }) {
     const dir = shotDirectory();
     fs6.mkdirSync(dir, { recursive: true });
     const outputPath = path8.join(dir, `shot-${Date.now()}.png`);
+    emitActivity({ type: "status", label: region ? "Zooming region" : "Viewing screen" });
     const payload = {
       action: "screenshot",
       outputPath,
@@ -4435,11 +4517,12 @@ function createComputerController({ config }) {
     };
     const lc = activeLastClickPayload();
     if (lc) payload.lastClick = lc;
+    if (virtualCursor) payload.virtualCursor = { ...virtualCursor };
     if (Number.isInteger(monitor)) payload.monitor = monitor;
     if (crop) payload.crop = crop;
     const result = await runPlatformHelper(payload);
     cleanOldShots();
-    updateFrameFromShot(result, Boolean(crop));
+    updateFrameFromShot({ ...result, fullScreen: Boolean(fullScreen) }, Boolean(crop));
     const encoded = encodeImageDataUrl(result.path || outputPath, result.mediaType);
     return {
       ...result,
@@ -4462,9 +4545,110 @@ function createComputerController({ config }) {
       maxWidth: options.maxWidth
     });
   }
+  async function listApps() {
+    enabled();
+    return runPlatformHelper({ action: "list_apps" });
+  }
+  async function focusApp(app, { launch = false } = {}) {
+    enabled();
+    const targetApp = String(app || "").trim();
+    if (!targetApp) throw new ToolError("bad_arguments", "focus_app requires an app name.");
+    emitActivity({ type: "app", app: targetApp, action: "focus" });
+    const res = await runPlatformHelper({ action: "focus_app", app: targetApp, launch: Boolean(launch) });
+    activeApp = res.app || targetApp;
+    return res;
+  }
+  async function openApp({ app, url, args } = {}) {
+    enabled();
+    const targetApp = String(app || "").trim();
+    const targetUrl = String(url || "").trim();
+    if (!targetApp && !targetUrl) throw new ToolError("bad_arguments", "open_app requires app or url.");
+    emitActivity({ type: "app", app: targetApp || targetUrl, action: "open" });
+    const res = await runPlatformHelper({
+      action: "open_app",
+      ...targetApp ? { app: targetApp } : {},
+      ...targetUrl ? { url: targetUrl } : {},
+      ...Array.isArray(args) ? { args: args.map((a) => String(a)) } : {}
+    });
+    if (targetApp) activeApp = res.app || targetApp;
+    return res;
+  }
+  async function maybeFocusTargetApp(app) {
+    const name = String(app || "").trim();
+    if (!name) return;
+    await focusApp(name, { launch: false });
+    await sleep(120);
+  }
+  async function dragInternal(options = {}) {
+    enabled();
+    await maybeFocusTargetApp(options.app);
+    const fromPt = await resolveStepTarget({
+      cell: options.fromCell,
+      nx: options.fromNx,
+      ny: options.fromNy,
+      x: options.fromX,
+      y: options.fromY
+    });
+    const toPt = await resolveStepTarget({
+      cell: options.toCell,
+      nx: options.toNx,
+      ny: options.toNy,
+      x: options.toX,
+      y: options.toY
+    });
+    const button = options.button || "left";
+    const durationMs = Number.isFinite(Number(options.durationMs)) ? Math.round(Number(options.durationMs)) : 320;
+    await glideCursor(fromPt, 150);
+    const fromNorm = toScreenNorm(fromPt.x, fromPt.y);
+    const toNorm = toScreenNorm(toPt.x, toPt.y);
+    emitActivity({
+      type: "drag",
+      fromX: fromPt.x,
+      fromY: fromPt.y,
+      toX: toPt.x,
+      toY: toPt.y,
+      fromNx: fromNorm.nx,
+      fromNy: fromNorm.ny,
+      toNx: toNorm.nx,
+      toNy: toNorm.ny,
+      durationMs,
+      button
+    });
+    const res = await runPlatformHelper({
+      action: "drag",
+      fromX: fromPt.x,
+      fromY: fromPt.y,
+      toX: toPt.x,
+      toY: toPt.y,
+      button,
+      durationMs,
+      preserveCursor: true
+    });
+    virtualCursor = { x: toPt.x, y: toPt.y };
+    recordClick(toPt.x, toPt.y);
+    const screenshot = await maybeFollowupScreenshot(options);
+    return screenshot ? { ...res, screenshot } : res;
+  }
   return {
     available: currentPlatformSupported && fs6.existsSync(COMPUTER_HELPER_PATH),
     enabled: Boolean(config.computerUse),
+    setActive(active, meta = {}) {
+      const next = Boolean(active);
+      if (next) {
+        activeCount += 1;
+        if (activeCount === 1) {
+          emitActivity({ type: "active", active: true, ...meta });
+        }
+      } else {
+        activeCount = Math.max(0, activeCount - 1);
+        if (activeCount === 0) {
+          emitActivity({ type: "active", active: false, ...meta });
+        }
+      }
+    },
+    getVirtualCursor() {
+      return virtualCursor ? { ...virtualCursor } : null;
+    },
     getFrame() {
       return lastFrame;
     },
@@ -4475,86 +4659,174 @@ function createComputerController({ config }) {
       return fetchInfo();
     },
     screenshot: takeScreenshot,
+    listApps,
+    focusApp,
+    openApp,
     async move(xOrTarget, maybeY) {
       enabled();
       const target = typeof xOrTarget === "object" && xOrTarget !== null ? xOrTarget : { x: xOrTarget, y: maybeY };
       const pt = await resolveStepTarget(target);
+      await glideCursor(pt, 160);
       return runPlatformHelper({ action: "move", x: pt.x, y: pt.y });
     },
     async click(options = {}) {
       enabled();
+      await maybeFocusTargetApp(options.app);
+      const button = options.button || "left";
+      const count = Math.max(1, Math.min(3, Math.trunc(Number(options.count) || (options.doubleClick ? 2 : 1))));
       const payload = {
         action: "click",
-        button: options.button || "left",
-        count: Math.max(1, Math.min(3, Math.trunc(Number(options.count) || (options.doubleClick ? 2 : 1))))
+        button,
+        count,
+        preserveCursor: true
       };
+      let pt = null;
       if (hasAnyTarget(options)) {
-        const pt = await resolveStepTarget(options);
+        pt = await resolveStepTarget(options);
+        await glideCursor(pt, 180);
         payload.x = pt.x;
         payload.y = pt.y;
       }
+      const clickPos = pt || virtualCursor;
+      if (clickPos) {
+        const norm = toScreenNorm(clickPos.x, clickPos.y);
+        emitActivity({ type: "click", x: clickPos.x, y: clickPos.y, nx: norm.nx, ny: norm.ny, button, count });
+      }
       const res = await runPlatformHelper(payload);
-      recordClick(res.x ?? payload.x, res.y ?? payload.y);
+      const finalX = pt ? pt.x : res.x ?? virtualCursor?.x;
+      const finalY = pt ? pt.y : res.y ?? virtualCursor?.y;
+      if (finalX != null && finalY != null) {
+        virtualCursor = { x: Math.round(Number(finalX)), y: Math.round(Number(finalY)) };
+        recordClick(finalX, finalY);
+      }
       const screenshot = await maybeFollowupScreenshot(options);
-      return screenshot ? { ...res, screenshot } : res;
+      return screenshot ? { ...res, x: finalX ?? res.x, y: finalY ?? res.y, screenshot } : { ...res, x: finalX ?? res.x, y: finalY ?? res.y };
     },
     async scroll(options = {}) {
       enabled();
+      await maybeFocusTargetApp(options.app);
       const payload = {
         action: "scroll",
         clicks: options.clicks,
-        horizontal: Boolean(options.horizontal)
+        horizontal: Boolean(options.horizontal),
+        preserveCursor: true
       };
+      let pt = null;
       if (hasAnyTarget(options)) {
-        const pt = await resolveStepTarget(options);
+        pt = await resolveStepTarget(options);
+        await glideCursor(pt, 140);
         payload.x = pt.x;
         payload.y = pt.y;
       }
+      const norm = pt ? toScreenNorm(pt.x, pt.y) : null;
+      emitActivity({
+        type: "scroll",
+        clicks: options.clicks,
+        horizontal: Boolean(options.horizontal),
+        ...norm ? { nx: norm.nx, ny: norm.ny, x: pt.x, y: pt.y } : {}
+      });
       const res = await runPlatformHelper(payload);
       const screenshot = await maybeFollowupScreenshot(options);
       return screenshot ? { ...res, screenshot } : res;
     },
     async type(text, options = {}) {
       enabled();
+      await maybeFocusTargetApp(options.app);
       const charDelayMs = options.charDelayMs ?? 6;
-      const res = await runPlatformHelper({ action: "type", text, charDelayMs });
+      const str = String(text ?? "");
+      emitActivity({ type: "type", characters: str.length, preview: str.slice(0, 24) });
+      const res = await runPlatformHelper({ action: "type", text: str, charDelayMs });
       const screenshot = await maybeFollowupScreenshot(options);
       return screenshot ? { ...res, screenshot } : res;
     },
     async key(keys, options = {}) {
       enabled();
+      await maybeFocusTargetApp(options.app);
       const holdMs = options.holdMs ?? 35;
+      await suppressEscIfNeeded(keys);
+      emitActivity({ type: "key", keys: String(keys || "") });
       const res = await runPlatformHelper({ action: "key", keys, holdMs });
       const screenshot = await maybeFollowupScreenshot(options);
       return screenshot ? { ...res, screenshot } : res;
     },
-    async drag(options = {}) {
+    drag: dragInternal,
+    async gesture(options = {}) {
       enabled();
-      const fromPt = await resolveStepTarget({
-        cell: options.fromCell,
-        nx: options.fromNx,
-        ny: options.fromNy,
-        x: options.fromX,
-        y: options.fromY
-      });
-      const toPt = await resolveStepTarget({
-        cell: options.toCell,
-        nx: options.toNx,
-        ny: options.toNy,
-        x: options.toX,
-        y: options.toY
-      });
+      await maybeFocusTargetApp(options.app);
+      const rawPoints = Array.isArray(options.points) ? options.points : [];
+      if (rawPoints.length < 2) {
+        throw new ToolError("bad_arguments", "gesture requires at least 2 points.");
+      }
+      if (rawPoints.length > 60) {
+        throw new ToolError("bad_arguments", "gesture supports at most 60 waypoints.");
+      }
+      const pts = [];
+      for (const wp of rawPoints) {
+        if (!wp || typeof wp !== "object") {
+          throw new ToolError("bad_arguments", "Each gesture waypoint must be a coordinate object.");
+        }
+        const resolved = await resolveStepTarget(wp);
+        pts.push({ x: resolved.x, y: resolved.y });
+      }
+      const button = options.button || "left";
+      const holdButton = options.holdButton !== false;
+      const durationMs = Number.isFinite(Number(options.durationMs)) ? Math.max(80, Math.min(4e3, Math.round(Number(options.durationMs)))) : 420;
+      await glideCursor(pts[0], 150);
+      const normPts = pts.map((p) => ({ x: p.x, y: p.y, ...toScreenNorm(p.x, p.y) }));
+      emitActivity({ type: "gesture", points: normPts, durationMs, button, holdButton });
       const res = await runPlatformHelper({
-        action: "drag",
-        fromX: fromPt.x,
-        fromY: fromPt.y,
-        toX: toPt.x,
-        toY: toPt.y,
-        durationMs: Number.isFinite(Number(options.durationMs)) ? Math.round(Number(options.durationMs)) : 320
+        action: "gesture",
+        points: pts,
+        button,
+        holdButton,
+        durationMs,
+        preserveCursor: true
       });
-      recordClick(toPt.x, toPt.y);
+      const lastPt = pts[pts.length - 1];
+      virtualCursor = { x: lastPt.x, y: lastPt.y };
+      recordClick(lastPt.x, lastPt.y);
       const screenshot = await maybeFollowupScreenshot(options);
       return screenshot ? { ...res, screenshot } : res;
+    },
+    async swipe(options = {}) {
+      enabled();
+      await maybeFocusTargetApp(options.app);
+      const dir = String(options.direction || "up").trim().toLowerCase();
+      if (!["up", "down", "left", "right"].includes(dir)) {
+        throw new ToolError("bad_arguments", "swipe direction must be up, down, left, or right.");
+      }
+      const dist = Math.max(40, Math.min(900, Math.round(Number(options.distance) || 250)));
+      const durationMs = Number.isFinite(Number(options.durationMs)) ? Math.max(80, Math.min(3e3, Math.round(Number(options.durationMs)))) : 280;
+      let startNorm;
+      if (hasAnyTarget(options)) {
+        const startPt = await resolveStepTarget(options);
+        const frame = referenceBounds();
+        startNorm = pointToNormalized(startPt.x, startPt.y, frame) || { nx: 500, ny: 500 };
+      } else {
+        startNorm = { nx: 500, ny: 500 };
+      }
+      let endNx = startNorm.nx;
+      let endNy = startNorm.ny;
+      if (dir === "up") endNy = clampNorm(startNorm.ny - dist);
+      else if (dir === "down") endNy = clampNorm(startNorm.ny + dist);
+      else if (dir === "left") endNx = clampNorm(startNorm.nx - dist);
+      else if (dir === "right") endNx = clampNorm(startNorm.nx + dist);
+      return dragInternal({
+        fromNx: startNorm.nx,
+        fromNy: startNorm.ny,
+        toNx: endNx,
+        toNy: endNy,
+        durationMs,
+        button: options.button || "left",
+        screenshotAfter: options.screenshotAfter,
+        screenshotDelayMs: options.screenshotDelayMs,
+        grid: options.grid,
+        cols: options.cols,
+        rows: options.rows,
+        fullScreen: options.fullScreen,
+        monitor: options.monitor,
+        maxWidth: options.maxWidth
+      });
     },
     wait(ms) {
       enabled();
@@ -4591,6 +4863,7 @@ function createComputerController({ config }) {
         }
         return n;
       };
+      let hasEsc = false;
       const resolvedSteps = [];
       let pendingClickCoord = null;
       for (const raw of steps) {
@@ -4606,11 +4879,13 @@ function createComputerController({ config }) {
             const pt = await resolveStepTarget(raw);
             out.x = pt.x;
             out.y = pt.y;
+            pendingClickCoord = { x: pt.x, y: pt.y };
             break;
           }
           case "click": {
             out.button = raw.button || "left";
             out.count = Math.max(1, Math.min(3, Math.trunc(Number(raw.count) || (raw.doubleClick ? 2 : 1))));
+            out.preserveCursor = true;
             if (hasAnyTarget(raw)) {
               const pt = await resolveStepTarget(raw);
               out.x = pt.x;
@@ -4648,8 +4923,25 @@ function createComputerController({ config }) {
             out.fromY = fromPt.y;
             out.toX = toPt.x;
             out.toY = toPt.y;
+            out.button = raw.button || "left";
+            out.preserveCursor = true;
             pendingClickCoord = { x: toPt.x, y: toPt.y };
             if (raw.durationMs != null) out.durationMs = Math.max(80, Math.min(3e3, Math.round(Number(raw.durationMs))));
+            break;
+          }
+          case "gesture": {
+            const rawPts = Array.isArray(raw.points) ? raw.points : [];
+            if (rawPts.length < 2) throw new ToolError("bad_arguments", "gesture step needs at least 2 points.");
+            out.points = [];
+            for (const wp of rawPts.slice(0, 60)) {
+              const pt = await resolveStepTarget(wp);
+              out.points.push({ x: pt.x, y: pt.y });
+            }
+            out.button = raw.button || "left";
+            out.holdButton = raw.holdButton !== false;
+            out.preserveCursor = true;
+            if (raw.durationMs != null) out.durationMs = Math.max(80, Math.min(4e3, Math.round(Number(raw.durationMs))));
+            pendingClickCoord = out.points[out.points.length - 1];
             break;
           }
           case "scroll": {
@@ -4657,6 +4949,7 @@ function createComputerController({ config }) {
             if (!clicks) throw new ToolError("bad_arguments", "scroll step needs non-zero clicks.");
             out.clicks = clicks;
             out.horizontal = Boolean(raw.horizontal);
+            out.preserveCursor = true;
             if (hasAnyTarget(raw)) {
               const pt = await resolveStepTarget(raw);
               out.x = pt.x;
@@ -4675,6 +4968,7 @@ function createComputerController({ config }) {
           case "key": {
             const keys = String(raw.keys || "").trim();
             if (!keys) throw new ToolError("bad_arguments", "key step needs keys.");
+            if (/\b(ESC|ESCAPE)\b/i.test(keys)) hasEsc = true;
             out.keys = keys;
             if (raw.holdMs != null) out.holdMs = Math.max(20, Math.min(3e3, Math.round(Number(raw.holdMs))));
             break;
@@ -4690,7 +4984,15 @@ function createComputerController({ config }) {
         }
         resolvedSteps.push(out);
       }
-      if (pendingClickCoord) recordClick(pendingClickCoord.x, pendingClickCoord.y);
+      if (hasEsc) {
+        emitActivity({ type: "suppress_esc", durationMs: Math.min(5e3, totalWaitMs + 800) });
+        if (typeof onActivity === "function") await sleep(25);
+      }
+      emitActivity({ type: "status", label: `Running ${resolvedSteps.length}-step sequence` });
+      if (pendingClickCoord) {
+        await glideCursor(pendingClickCoord, 140);
+        recordClick(pendingClickCoord.x, pendingClickCoord.y);
+      }
       let shotPayload = null;
       let shotPath = null;
       if (screenshotAfter !== false) {
@@ -4708,6 +5010,7 @@ function createComputerController({ config }) {
         };
         const lc = activeLastClickPayload();
         if (lc) shotPayload.lastClick = lc;
+        if (virtualCursor) shotPayload.virtualCursor = { ...virtualCursor };
         if (Number.isInteger(monitor)) shotPayload.monitor = monitor;
       }
       const result = await runPlatformHelper(
@@ -4768,10 +5071,21 @@ function formatResolutionLine(shot) {
   return parts.join(" ");
 }
 function createComputerTool({ computer }) {
+  const pointSchema = {
+    type: "object",
+    properties: {
+      cell: { type: "string", description: 'Grid cell e.g. "E4".' },
+      nx: { type: "number", description: "Normalized X (0\u20131000)." },
+      ny: { type: "number", description: "Normalized Y (0\u20131000)." },
+      x: { type: "integer", description: "Raw screen X coordinate." },
+      y: { type: "integer", description: "Raw screen Y coordinate." }
+    },
+    additionalProperties: false
+  };
   const stepProperties = {
     action: {
       type: "string",
-      enum: ["move", "click", "drag", "scroll", "type", "key", "wait", "mouse_down", "mouse_up"],
+      enum: ["move", "click", "drag", "gesture", "scroll", "type", "key", "wait", "mouse_down", "mouse_up"],
       description: "Input step to run."
     },
     cell: { type: "string", description: 'Grid cell target e.g. "E4", "E4:tl", "G7:bottom".' },
@@ -4798,7 +5112,9 @@ function createComputerTool({ computer }) {
     fromY: { type: "integer" },
     toX: { type: "integer" },
     toY: { type: "integer" },
-    durationMs: { type: "integer", description: "Drag duration in ms." },
+    points: { type: "array", items: pointSchema, description: "Waypoints for a smooth gesture path." },
+    holdButton: { type: "boolean", description: "Hold mouse button during gesture (default true)." },
+    durationMs: { type: "integer", description: "Drag or gesture duration in ms." },
     ms: { type: "integer", description: 'Milliseconds to wait (for action="wait").' },
     delayMs: { type: "integer", description: "Wait ms BEFORE running this step." },
     afterMs: { type: "integer", description: "Wait ms AFTER running this step." }
@@ -4807,28 +5123,31 @@ function createComputerTool({ computer }) {
     name: "computer",
     group: "computer",
     description: [
-      "Control the desktop accurately at any screen resolution using 0\u20131000 normalized edge rulers, optional grid cells, zoom regions, keyboard shortcuts, and timed input sequences. Every action requires user approval unless allowed.",
+      "Control the desktop accurately at any screen resolution using 0\u20131000 normalized edge rulers, optional grid cells, zoom regions, app focusing/launching, smooth drag/swipe/multi-point gestures, keyboard shortcuts, and timed input sequences. Every action requires user approval unless allowed.",
       "Recommended workflow for pinpoint accuracy:",
       "1. Call screenshot first. Screenshots overlay non-occluding 0\u20131000 gridlines (major 100, minor 50), 4-edge 100..900 rulers, edge A\u2013P / 1\u201310 labels, an orange cursor ring, and a cyan crosshair on the previous click.",
       '2. Prefer exact normalized nx/ny (0\u20131000) read from the 4-edge rulers for buttons/icons/links, OR cell ("E4", "E4:tl", etc.) \u2014 works identically on 720p, 1080p, Retina, 4K, ultrawide, and multi-monitor displays.',
       '3. For small/dense UI controls or after any miss, call screenshot with region (e.g. "D4:G6", "E4", or {nx0, ny0, nx1, ny1}) to zoom in at high resolution; subsequent nx/ny/cell coordinates map inside that zoomed region.',
-      "4. Prefer reliable OS keyboard shortcuts (CMD+... on macOS, CTRL+... / WIN+R on Windows/Linux) when cleaner than pointer clicks.",
-      '5. Use action="sequence" (or screenshotAfter: true on click/type/key/drag) to act and immediately receive a fresh screenshot.'
+      "4. Use list_apps, focus_app, open_app (or the optional `app` parameter on input actions) to target specific apps cleanly, and drag/gesture/swipe for smooth pointer gestures.",
+      '5. Use action="sequence" (or screenshotAfter: true on click/type/key/drag/gesture/swipe) to act and immediately receive a fresh screenshot.'
     ].join("\n"),
     parameters: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["screenshot", "click", "move", "drag", "scroll", "type", "key", "wait", "sequence", "cursor", "info"],
+          enum: ["screenshot", "click", "move", "drag", "gesture", "swipe", "scroll", "type", "key", "wait", "sequence", "cursor", "info", "list_apps", "focus_app", "open_app"],
           description: "Action to perform."
         },
+        app: { type: "string", description: "Application name to list/focus/open, or focus before performing click/drag/gesture/swipe/scroll/type/key." },
+        url: { type: "string", description: 'Optional URL or file path to open with action="open_app".' },
+        launch: { type: "boolean", description: 'Launch the app if not running (for action="focus_app").' },
         cell: { type: "string", description: 'Grid cell from the screenshot overlay, e.g. "E4", "G7:tl", "B2:bottom".' },
         nx: { type: "number", description: "Normalized 0\u20131000 X coordinate within the last screenshot (0 left, 1000 right)." },
         ny: { type: "number", description: "Normalized 0\u20131000 Y coordinate within the last screenshot (0 top, 1000 bottom)." },
         x: { type: "integer", description: "Raw screen X coordinate." },
         y: { type: "integer", description: "Raw screen Y coordinate." },
-        button: { type: "string", enum: ["left", "right", "middle"], description: "Mouse button for click." },
+        button: { type: "string", enum: ["left", "right", "middle"], description: "Mouse button for click/drag/gesture." },
         count: { type: "integer", description: "Click count: 1 = single, 2 = double, 3 = triple." },
         doubleClick: { type: "boolean", description: "Double click instead of single click." },
         clicks: { type: "integer", description: "Scroll steps (+ up/right, - down/left)." },
@@ -4847,7 +5166,11 @@ function createComputerTool({ computer }) {
         fromY: { type: "integer", description: "Drag start y." },
         toX: { type: "integer", description: "Drag end x." },
         toY: { type: "integer", description: "Drag end y." },
-        durationMs: { type: "integer", description: "Drag duration in ms (80\u20133000)." },
+        points: { type: "array", items: pointSchema, description: 'Ordered waypoints (2\u201360) for smooth action="gesture".' },
+        holdButton: { type: "boolean", description: "Hold mouse button during gesture (default true)." },
+        direction: { type: "string", enum: ["up", "down", "left", "right"], description: 'Swipe direction (for action="swipe").' },
+        distance: { type: "integer", description: "Swipe distance in 0\u20131000 normalized units (default 250)." },
+        durationMs: { type: "integer", description: "Drag/gesture/swipe duration in ms (80\u20134000)." },
         ms: { type: "integer", description: 'Milliseconds to wait (10\u201315000, for action="wait").' },
         region: {
           description: 'Zoom into a region of the last screenshot: cell/range string ("D4:G7", "E4") or normalized box {nx0, ny0, nx1, ny1}.',
@@ -4942,8 +5265,23 @@ function createComputerTool({ computer }) {
           const result = await computer.move({ cell: args.cell, nx: args.nx, ny: args.ny, x: args.x, y: args.y });
           return { title: `Moved to ${result.x},${result.y}`, output: `Moved the mouse to ${result.x},${result.y}.` };
         }
+        case "list_apps": {
+          const result = await computer.listApps();
+          const apps = Array.isArray(result.apps) ? result.apps : [];
+          const lines = apps.length ? apps.map((a) => `- ${a.name}${a.active ? " (active)" : ""}${a.pid ? ` [pid ${a.pid}]` : ""}${a.title && a.title !== a.name ? ` \u2014 ${a.title}` : ""}`) : ["No visible running applications found."];
+          return { title: `Running apps (${apps.length})`, output: lines.join("\n"), meta: result };
+        }
+        case "focus_app": {
+          const result = await computer.focusApp(args.app, { launch: Boolean(args.launch) });
+          return { title: `Focused ${result.app || args.app}`, output: `Focused application: ${result.app || args.app}.`, meta: result };
+        }
+        case "open_app": {
+          const result = await computer.openApp({ app: args.app, url: args.url });
+          return { title: `Opened ${result.app || args.app || args.url}`, output: `Opened ${result.app || args.app || args.url}.`, meta: result };
+        }
         case "click": {
           const result = await computer.click({
+            app: args.app,
             cell: args.cell,
             nx: args.nx,
             ny: args.ny,
@@ -4972,6 +5310,7 @@ function createComputerTool({ computer }) {
           const clicks = Math.max(-20, Math.min(20, Math.trunc(Number(args.clicks) || 0)));
           if (!clicks) throw new ToolError("bad_arguments", "scroll needs a non-zero clicks value.");
           const result = await computer.scroll({
+            app: args.app,
             cell: args.cell,
             nx: args.nx,
             ny: args.ny,
@@ -5000,6 +5339,7 @@ function createComputerTool({ computer }) {
           if (!text) throw new ToolError("bad_arguments", "type needs text.");
           if (text.length > 1e4) throw new ToolError("too_long", "Text is limited to 10000 characters per action.");
           const result = await computer.type(text, {
+            app: args.app,
             charDelayMs: args.charDelayMs,
             screenshotAfter: Boolean(args.screenshotAfter),
             screenshotDelayMs: args.screenshotDelayMs,
@@ -5021,6 +5361,7 @@ function createComputerTool({ computer }) {
           const keys = String(args.keys || "").trim();
           if (!keys) throw new ToolError("bad_arguments", "key needs a key or combination.");
           const result = await computer.key(keys, {
+            app: args.app,
             holdMs: args.holdMs,
             screenshotAfter: Boolean(args.screenshotAfter),
             screenshotDelayMs: args.screenshotDelayMs,
@@ -5045,6 +5386,8 @@ function createComputerTool({ computer }) {
             throw new ToolError("bad_arguments", "drag needs start (fromCell / fromNx,fromNy / fromX,fromY) and end (toCell / toNx,toNy / toX,toY).");
           }
           const result = await computer.drag({
+            app: args.app,
+            button: args.button || "left",
             fromCell: args.fromCell,
             fromNx: args.fromNx,
             fromNy: args.fromNy,
@@ -5069,6 +5412,57 @@ function createComputerTool({ computer }) {
           return {
             title: formatStepSummary(args),
             output: `Dragged from ${result.fromX},${result.fromY} to ${result.toX},${result.toY}.${shot ? ` ${formatResolutionLine(shot)}` : ""}`,
+            images: shot?.dataUrl ? [{ dataUrl: shot.dataUrl, mediaType: shot.mediaType || "image/png" }] : []
+          };
+        }
+        case "gesture": {
+          const result = await computer.gesture({
+            app: args.app,
+            points: args.points,
+            button: args.button || "left",
+            holdButton: args.holdButton,
+            durationMs: args.durationMs,
+            screenshotAfter: Boolean(args.screenshotAfter),
+            screenshotDelayMs: args.screenshotDelayMs,
+            grid: args.grid,
+            cols: args.cols,
+            rows: args.rows,
+            fullScreen: args.fullScreen,
+            monitor: args.monitor,
+            maxWidth: args.maxWidth
+          });
+          const shot = result.screenshot;
+          return {
+            title: formatStepSummary(args),
+            output: `Performed gesture across ${Array.isArray(args.points) ? args.points.length : 0} waypoints.${shot ? ` ${formatResolutionLine(shot)}` : ""}`,
+            images: shot?.dataUrl ? [{ dataUrl: shot.dataUrl, mediaType: shot.mediaType || "image/png" }] : []
+          };
+        }
+        case "swipe": {
+          const result = await computer.swipe({
+            app: args.app,
+            direction: args.direction,
+            distance: args.distance,
+            durationMs: args.durationMs,
+            button: args.button || "left",
+            cell: args.cell,
+            nx: args.nx,
+            ny: args.ny,
+            x: args.x,
+            y: args.y,
+            screenshotAfter: Boolean(args.screenshotAfter),
+            screenshotDelayMs: args.screenshotDelayMs,
+            grid: args.grid,
+            cols: args.cols,
+            rows: args.rows,
+            fullScreen: args.fullScreen,
+            monitor: args.monitor,
+            maxWidth: args.maxWidth
+          });
+          const shot = result.screenshot;
+          return {
+            title: formatStepSummary(args),
+            output: `Swiped ${args.direction || "up"} from ${result.fromX},${result.fromY} to ${result.toX},${result.toY}.${shot ? ` ${formatResolutionLine(shot)}` : ""}`,
             images: shot?.dataUrl ? [{ dataUrl: shot.dataUrl, mediaType: shot.mediaType || "image/png" }] : []
           };
         }
@@ -7442,7 +7836,10 @@ async function createDesktopServer({
   let plugins = await loadPlugins({ cwd, config });
   const mcp = createMcpManager({ cwd, config });
   loadMcpConfig({ cwd, config });
-  const computer = createComputerController({ config });
+  const computer = createComputerController({
+    config,
+    onActivity: (event) => broadcast("computer_activity", event)
+  });
   const computerAgent = createComputerAgentManager({
     computer,
     config,
@@ -8239,6 +8636,11 @@ data: ${JSON.stringify({ ok: true })}
             activeAbort = null;
             activeRunStartedAt = 0;
             steeringQueue = [];
+            try {
+              computer.setActive?.(false);
+              broadcast("computer_activity", { type: "active", active: false });
+            } catch {
+            }
             client.me({ timeoutMs: 8e3 }).then((fresh) => {
               if (closed) return;
               me = fresh;

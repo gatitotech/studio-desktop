@@ -2,8 +2,14 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{
+    AppHandle, Emitter, Manager, Position, RunEvent, Size, State, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 
 #[cfg(target_os = "macos")]
 use tauri::TitleBarStyle;
@@ -12,6 +18,19 @@ use tauri::TitleBarStyle;
 use std::os::windows::process::CommandExt;
 
 struct BackendState(Mutex<Option<Child>>);
+
+struct OverlayState {
+    active: AtomicBool,
+    generation: AtomicU64,
+    suppress_esc_until: AtomicU64,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// Strip the Windows `\\?\` verbatim prefix that `Path::canonicalize` / `resource_dir()`
 /// adds, because Node.js ESM fails with `EISDIR` when invoked with a `\\?\` script path.
@@ -190,10 +209,158 @@ fn close_window(window: tauri::WebviewWindow) -> Result<(), String> {
     window.close().map_err(|e| e.to_string())
 }
 
+fn ensure_overlay_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window("computer-overlay") {
+        let _ = existing.set_ignore_cursor_events(true);
+        let _ = existing.set_always_on_top(true);
+        if let Ok(Some(mon)) = app.primary_monitor() {
+            let _ = existing.set_position(Position::Physical(*mon.position()));
+            let _ = existing.set_size(Size::Physical(*mon.size()));
+        }
+        return Ok(existing);
+    }
+
+    let win = WebviewWindowBuilder::new(
+        app,
+        "computer-overlay",
+        WebviewUrl::App("overlay.html".into()),
+    )
+    .title("Gatita Computer Overlay")
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .focusable(false)
+    .shadow(false)
+    .resizable(false)
+    .visible(false)
+    .content_protected(true)
+    .build()
+    .map_err(|e| e.to_string())?;
+
+    let _ = win.set_ignore_cursor_events(true);
+    let _ = win.set_always_on_top(true);
+    if let Ok(Some(mon)) = app.primary_monitor() {
+        let _ = win.set_position(Position::Physical(*mon.position()));
+        let _ = win.set_size(Size::Physical(*mon.size()));
+    }
+    Ok(win)
+}
+
+#[tauri::command]
+fn computer_overlay_start(app: AppHandle, state: State<'_, OverlayState>) -> Result<(), String> {
+    state.generation.fetch_add(1, Ordering::SeqCst);
+    state.active.store(true, Ordering::SeqCst);
+
+    let win = ensure_overlay_window(&app)?;
+    let _ = win.set_ignore_cursor_events(true);
+    let _ = win.set_always_on_top(true);
+    let _ = win.show();
+
+    let esc = Shortcut::new(None, Code::Escape);
+    if !app.global_shortcut().is_registered(esc) {
+        let _ = app.global_shortcut().register(esc);
+    }
+
+    let _ = app.emit(
+        "gatita-overlay-state",
+        serde_json::json!({ "active": true }),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn computer_overlay_stop(app: AppHandle, state: State<'_, OverlayState>) -> Result<(), String> {
+    state.active.store(false, Ordering::SeqCst);
+    let gen = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+    let esc = Shortcut::new(None, Code::Escape);
+    if app.global_shortcut().is_registered(esc) {
+        let _ = app.global_shortcut().unregister(esc);
+    }
+
+    let _ = app.emit(
+        "gatita-overlay-state",
+        serde_json::json!({ "active": false }),
+    );
+
+    let app_clone = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(260));
+        let st = app_clone.state::<OverlayState>();
+        if !st.active.load(Ordering::SeqCst) && st.generation.load(Ordering::SeqCst) == gen {
+            if let Some(ov) = app_clone.get_webview_window("computer-overlay") {
+                let _ = ov.hide();
+            }
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn computer_overlay_event(app: AppHandle, payload: serde_json::Value) -> Result<(), String> {
+    let _ = app.emit("gatita-overlay-event", payload);
+    Ok(())
+}
+
+#[tauri::command]
+fn computer_overlay_suppress_esc(
+    state: State<'_, OverlayState>,
+    duration_ms: u64,
+) -> Result<(), String> {
+    let dur = duration_ms.min(5000);
+    state
+        .suppress_esc_until
+        .store(now_ms().saturating_add(dur), Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+fn computer_overlay_state(state: State<'_, OverlayState>) -> serde_json::Value {
+    serde_json::json!({ "active": state.active.load(Ordering::SeqCst) })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(BackendState(Mutex::new(None)))
+        .manage(OverlayState {
+            active: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            suppress_esc_until: AtomicU64::new(0),
+        })
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    if event.state == ShortcutState::Pressed && shortcut.matches(None, Code::Escape)
+                    {
+                        let state = app.state::<OverlayState>();
+                        if !state.active.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if now_ms() <= state.suppress_esc_until.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        state.active.store(false, Ordering::SeqCst);
+                        state.generation.fetch_add(1, Ordering::SeqCst);
+                        let _ = app
+                            .global_shortcut()
+                            .unregister(Shortcut::new(None, Code::Escape));
+                        let _ = app.emit(
+                            "gatita-overlay-state",
+                            serde_json::json!({ "active": false, "cancelled": true }),
+                        );
+                        if let Some(ov) = app.get_webview_window("computer-overlay") {
+                            let _ = ov.hide();
+                        }
+                        let _ = app.emit(
+                            "gatita-computer-cancel",
+                            serde_json::json!({ "reason": "escape" }),
+                        );
+                    }
+                })
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             get_window_platform,
             drag_window,
@@ -201,7 +368,12 @@ pub fn run() {
             toggle_maximize_window,
             toggle_fullscreen_window,
             get_window_state,
-            close_window
+            close_window,
+            computer_overlay_start,
+            computer_overlay_stop,
+            computer_overlay_event,
+            computer_overlay_suppress_esc,
+            computer_overlay_state
         ])
         .setup(|app| {
             let mut builder = WebviewWindowBuilder::new(
@@ -262,6 +434,8 @@ pub fn run() {
         .expect("error while building Gatita Studio Desktop")
         .run(|app_handle, event| {
             if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
+                let esc = Shortcut::new(None, Code::Escape);
+                let _ = app_handle.global_shortcut().unregister(esc);
                 if let Some(state) = app_handle.try_state::<BackendState>() {
                     if let Ok(mut guard) = state.0.lock() {
                         if let Some(mut proc) = guard.take() {

@@ -2656,6 +2656,19 @@ function connectEvents() {
   on('notice', (ev) => {
     if (ev.message) setFlash(ev.message);
   });
+  on('computer_activity', (ev) => {
+    const invoke = window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke || !ev || typeof ev !== 'object') return;
+    if (ev.type === 'active') {
+      invoke(ev.active ? 'computer_overlay_start' : 'computer_overlay_stop').catch(() => {});
+      return;
+    }
+    if (ev.type === 'suppress_esc') {
+      invoke('computer_overlay_suppress_esc', { durationMs: Number(ev.durationMs) || 500 }).catch(() => {});
+      return;
+    }
+    invoke('computer_overlay_event', { payload: ev }).catch(() => {});
+  });
   on('error', (ev) => {
     showToast(ev.message || 'Gatita encountered an error.', 'danger');
     setFlash(ev.message || 'error');
@@ -3247,6 +3260,18 @@ function initWindowControls() {
       doFullscreen();
     }
   });
+
+  // Listen for global Esc cancellation from the Computer Use overlay.
+  const tauriListen = window.__TAURI__?.event?.listen;
+  if (tauriListen) {
+    tauriListen('gatita-computer-cancel', () => {
+      if (state.running) {
+        stopRun().catch(() => {});
+        showToast('Computer use cancelled (Esc).', 'warning');
+      }
+      invoke?.('computer_overlay_stop')?.catch?.(() => {});
+    });
+  }
 }
 
 async function init() {

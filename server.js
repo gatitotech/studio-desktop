@@ -252,7 +252,10 @@ export async function createDesktopServer({
   let plugins = await loadPlugins({ cwd, config });
   const mcp = createMcpManager({ cwd, config });
   loadMcpConfig({ cwd, config });
-  const computer = createComputerController({ config });
+  const computer = createComputerController({
+    config,
+    onActivity: (event) => broadcast('computer_activity', event),
+  });
   const computerAgent = createComputerAgentManager({
     computer,
     config,
@@ -1125,6 +1128,12 @@ export async function createDesktopServer({
             activeAbort = null;
             activeRunStartedAt = 0;
             steeringQueue = [];
+            try {
+              computer.setActive?.(false);
+              broadcast('computer_activity', { type: 'active', active: false });
+            } catch {
+              // Ignore overlay cleanup errors.
+            }
             // Refresh usage in background
             client.me({ timeoutMs: 8000 }).then((fresh) => {
               if (closed) return;
