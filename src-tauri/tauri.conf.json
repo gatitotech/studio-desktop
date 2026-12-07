@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Gatita Studio",
-  "mainBinaryName": "Gatita Studio",
-  "version": "1.3.0",
+  "mainBinaryName": "gatita-studio",
+  "version": "1.4.0",
   "identifier": "tech.gatita.studio.desktop",
   "build": {
     "frontendDist": "../ui"

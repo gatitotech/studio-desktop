@@ -242,11 +242,12 @@ export async function createDesktopServer({
   let client = initialClient || createApiClient({
     serverUrl: config.serverUrl,
     token: authToken(config.serverUrl),
+    clientType: 'desktop',
     chatTimeoutMs: chatTimeoutMsFromConfig(config),
   });
   let me = null;
   let models = [];
-  let defaultModel = config.defaultModel || 'gatita-fast';
+  let defaultModel = config.defaultModel || 'gatita-light';
   let online = false;
   let skills = loadSkills({ cwd });
   let plugins = await loadPlugins({ cwd, config });
@@ -498,6 +499,7 @@ export async function createDesktopServer({
         const nextClient = createApiClient({
           serverUrl: config.serverUrl,
           token: mode === 'token' ? String(body.token || '').trim() : '',
+          clientType: 'desktop',
           chatTimeoutMs: chatTimeoutMsFromConfig(config),
         });
         let payload;
@@ -551,12 +553,58 @@ export async function createDesktopServer({
 
       if (req.method === 'GET' && pathname === '/api/usage') {
         if (!client.token) return sendJson(res, 401, { error: 'Not signed in.' });
-        const [meData, usageData] = await Promise.all([
+        const [meData, usageData, credsData] = await Promise.all([
           client.me({ timeoutMs: 12_000 }),
           client.usage(30, { timeoutMs: 12_000 }).catch(() => null),
+          client.creds({ timeoutMs: 12_000 }).catch(() => null),
         ]);
         me = meData;
-        sendJson(res, 200, { me: meData, usage: usageData });
+        sendJson(res, 200, { me: meData, usage: usageData, creds: credsData || meData?.creds || null });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/creds') {
+        if (!client.token) return sendJson(res, 401, { error: 'Not signed in.' });
+        const credsData = await client.creds({ timeoutMs: 12_000 });
+        await refreshSession();
+        sendJson(res, 200, { creds: credsData, me, models });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/passes/unlock') {
+        if (!client.token) return sendJson(res, 401, { error: 'Not signed in.' });
+        const body = await readJsonBody(req);
+        const modelId = String(body.modelId || body.model || '').trim();
+        if (!modelId) return sendJson(res, 400, { error: 'modelId is required.' });
+        try {
+          const unlocked = await client.unlockPass(modelId, { timeoutMs: 15_000 });
+          await refreshSession();
+          broadcast('state_change', { reason: 'pass_unlocked', modelId });
+          sendJson(res, 200, { ...unlocked, me, models });
+        } catch (err) {
+          sendJson(res, err.status || 400, {
+            error: err.message || 'Could not unlock model pass.',
+            code: err.code || 'unlock_failed',
+            details: err.details || null,
+          });
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/creds/daily-claim') {
+        if (!client.token) return sendJson(res, 401, { error: 'Not signed in.' });
+        try {
+          const claimed = await client.claimDailyCreds({ timeoutMs: 15_000 });
+          await refreshSession();
+          broadcast('state_change', { reason: 'daily_claimed' });
+          sendJson(res, 200, { ...claimed, me, models });
+        } catch (err) {
+          sendJson(res, err.status || 400, {
+            error: err.message || 'Could not claim daily Creds.',
+            code: err.code || 'daily_claim_failed',
+            details: err.details || null,
+          });
+        }
         return;
       }
 
@@ -576,6 +624,7 @@ export async function createDesktopServer({
         if (typeof patch.showWork === 'boolean') config.showWork = patch.showWork;
         if (patch.mode === 'plan' || patch.mode === 'build') config.mode = patch.mode;
         if (patch.defaultModel) config.defaultModel = String(patch.defaultModel);
+        if (typeof patch.autoUnlockModels === 'boolean') config.autoUnlockModels = patch.autoUnlockModels;
         if (patch.reasoning) config.reasoning = String(patch.reasoning);
         if (patch.chatTimeoutSec !== undefined) {
           config.chatTimeoutSec = normalizeChatTimeoutSec(patch.chatTimeoutSec);
@@ -739,14 +788,37 @@ export async function createDesktopServer({
 
       // Updates (/update)
       if (req.method === 'GET' && pathname === '/api/update/check') {
-        const [desktopUpdate, cliState] = await Promise.all([
+        const [desktopUpdate, cliState, serverConfig] = await Promise.all([
           checkDesktopReleaseUpdate(),
           checkForUpdate({ force: true }).catch((error) => ({ error: String(error?.message || error) })),
+          typeof client.getConfig === 'function' ? client.getConfig({ timeoutMs: 8_000 }).catch(() => null) : Promise.resolve(null),
         ]);
+        const minDesktopVersion = serverConfig?.minDesktopVersion || serverConfig?.minClientVersion || null;
+        const minClientVersion = serverConfig?.minClientVersion || cliState?.minVersion || null;
+        const serverRequiresDesktop = Boolean(
+          serverConfig?.updateRequired
+          && minDesktopVersion
+          && compareVersions(minDesktopVersion, DESKTOP_VERSION) > 0,
+        );
+        const serverRequiresCli = Boolean(
+          serverConfig?.updateRequired
+          && minClientVersion
+          && compareVersions(minClientVersion, CLIENT_VERSION) > 0,
+        );
+        const enrichedDesktopUpdate = {
+          ...desktopUpdate,
+          available: Boolean(desktopUpdate?.available || serverRequiresDesktop),
+          required: serverRequiresDesktop,
+          minVersion: minDesktopVersion,
+          latestVersion: desktopUpdate?.latestVersion || (serverRequiresDesktop ? minDesktopVersion : null),
+          desktopUrl: serverConfig?.desktopUrl || desktopUpdate?.releaseUrl || 'https://gatita.tech/studio',
+        };
         const cliNotice = formatUpdateNotice(cliState);
         const cliUpdate = {
-          available: Boolean(cliNotice),
-          latestVersion: cliState?.latestVersion || null,
+          available: Boolean(cliNotice || serverRequiresCli),
+          required: Boolean(cliNotice?.required || serverRequiresCli),
+          minVersion: minClientVersion,
+          latestVersion: cliState?.latestVersion || (serverRequiresCli ? minClientVersion : null),
           tarball: cliState?.tarball || null,
           sha256: cliState?.sha256 || null,
           size: cliNotice?.size || null,
@@ -756,7 +828,10 @@ export async function createDesktopServer({
         sendJson(res, 200, {
           currentVersion: DESKTOP_VERSION,
           cliVersion: CLIENT_VERSION,
-          desktopUpdate,
+          required: Boolean(enrichedDesktopUpdate.required || cliUpdate.required),
+          minVersion: minDesktopVersion || minClientVersion,
+          desktopUrl: enrichedDesktopUpdate.desktopUrl,
+          desktopUpdate: enrichedDesktopUpdate,
           cliUpdate,
         });
         return;
@@ -824,20 +899,37 @@ export async function createDesktopServer({
         return;
       }
 
-      // Banked Resets (/reset)
-      if (req.method === 'GET' && pathname === '/api/resets') {
+      // Admin Creds Grants (/admin)
+      if (req.method === 'POST' && pathname === '/api/admin/creds/grant') {
         if (!client.token) return sendJson(res, 401, { error: 'Not signed in.' });
-        const payload = await client.usageResets({ timeoutMs: 12_000 });
+        const body = await readJsonBody(req);
+        const result = await client.adminGrantCreds(body, { timeoutMs: 20_000 });
+        const freshMe = await client.me({ timeoutMs: 12_000 }).catch(() => me);
+        me = freshMe;
+        sendJson(res, 200, { result, me: freshMe });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/admin/creds/grants') {
+        if (!client.token) return sendJson(res, 401, { error: 'Not signed in.' });
+        const limit = Number(url.searchParams.get('limit')) || 30;
+        const payload = await client.adminListCredGrants({ limit }, { timeoutMs: 12_000 });
         sendJson(res, 200, payload);
         return;
       }
 
-      if (req.method === 'POST' && pathname === '/api/resets/consume') {
-        if (!client.token) return sendJson(res, 401, { error: 'Not signed in.' });
-        const result = await client.consumeReset({ timeoutMs: 12_000 });
-        const freshMe = await client.me({ timeoutMs: 12_000 }).catch(() => me);
-        me = freshMe;
-        sendJson(res, 200, { result, me: freshMe });
+      // Computer Use Permissions Setup (/setup, /computer)
+      if (req.method === 'GET' && pathname === '/api/computer/permissions') {
+        const status = await computer.checkPermissions();
+        sendJson(res, 200, status);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/computer/permissions/request') {
+        const body = await readJsonBody(req);
+        const permission = String(body.permission || 'all');
+        const status = await computer.requestPermissions(permission);
+        sendJson(res, 200, status);
         return;
       }
 
@@ -961,6 +1053,35 @@ export async function createDesktopServer({
         const reasoning = String(body.reasoning || chat.reasoning || config.reasoning || 'off');
         const mode = body.mode === 'plan' ? 'plan' : (config.mode === 'plan' ? 'plan' : 'build');
         if (body.goal !== undefined) activeGoal = String(body.goal || '').trim();
+
+        const effectiveAutoUnlock = Boolean(body.autoUnlock || config.autoUnlockModels);
+        const passCost = Number(model?.passCost ?? 0);
+        const activePass = model?.activePass && Number(model.activePass.unlockedUntil) > Date.now()
+          ? model.activePass
+          : (me?.creds?.passesByModel?.[model.id]?.unlockedUntil > Date.now()
+            ? me.creds.passesByModel[model.id]
+            : null);
+
+        if (passCost > 0 && !activePass && !effectiveAutoUnlock) {
+          const balance = Math.max(0, Math.trunc(Number(me?.creds?.balance ?? me?.user?.credsBalance ?? 0)));
+          const canAfford = balance >= passCost;
+          return sendJson(res, 402, {
+            code: canAfford ? 'pass_required' : 'insufficient_creds',
+            error: canAfford
+              ? `Unlock ${model.name || model.id} for 1 hour (${passCost} ${passCost === 1 ? 'Cred' : 'Creds'}) to continue.`
+              : `You need ${passCost} ${passCost === 1 ? 'Cred' : 'Creds'} to unlock ${model.name || model.id} for 1 hour (you have ${balance}).`,
+            details: {
+              modelId: model.id,
+              modelName: model.name || model.id,
+              cost: passCost,
+              balance,
+              required: passCost,
+              canAfford,
+              shortfall: Math.max(0, passCost - balance),
+              durationSeconds: 3600,
+            },
+          });
+        }
 
         // Auto-title new chats from first user prompt
         const existingMsgs = store.listMessages(chat.id);
@@ -1096,6 +1217,7 @@ export async function createDesktopServer({
                     chatId: freshChat.id,
                     code: event.error?.code || event.code || 'agent_error',
                     message: event.error?.message || event.message || 'Gatita could not answer.',
+                    details: event.error?.details || null,
                   });
                   return;
                 }
@@ -1134,13 +1256,18 @@ export async function createDesktopServer({
             } catch {
               // Ignore overlay cleanup errors.
             }
-            // Refresh usage in background
-            client.me({ timeoutMs: 8000 }).then((fresh) => {
+            // Refresh Creds, active passes, and models in background
+            Promise.all([
+              client.me({ timeoutMs: 8000 }),
+              client.models({ timeoutMs: 8000 }).catch(() => null),
+            ]).then(([fresh, freshModels]) => {
               if (closed) return;
               me = fresh;
+              if (Array.isArray(freshModels?.data)) models = freshModels.data;
               broadcast('run_end', {
                 chatId: freshChat.id,
                 me: fresh,
+                models,
                 chats: store.listChats({ limit: 100 }),
                 todos: store.listTodos(freshChat.id),
                 pendingPlan,
@@ -1220,6 +1347,8 @@ export async function createDesktopServer({
     sseClients.clear();
     try {
       server.close();
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
     } catch {
       // Ignore.
     }

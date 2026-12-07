@@ -3,7 +3,8 @@ const TOKEN = window.__GATITA_SESSION_TOKEN__ || '';
 const SLASH_COMMANDS = [
   { name: 'help', desc: 'Show keys and commands' },
   { name: 'settings', desc: 'Open settings (theme, timeout, computer use, sounds)' },
-  { name: 'computer', desc: 'Toggle desktop control: /computer on, off, status' },
+  { name: 'setup', desc: 'Guided App Setup & OS permissions checklist' },
+  { name: 'computer', desc: 'Toggle desktop control: /computer on, off, setup, test' },
   { name: 'update', desc: 'Check for and install Gatita Studio updates' },
   { name: 'mcp', desc: 'MCP servers and tools · /mcp discover scans localhost' },
   { name: 'skills', desc: 'Browse or inspect installed skills' },
@@ -19,8 +20,9 @@ const SLASH_COMMANDS = [
   { name: 'plan', desc: 'Plan mode: read-only planning before edits' },
   { name: 'build', desc: 'Build mode: edit and run commands' },
   { name: 'goal', desc: 'Keep working until a goal is complete: /goal <task>, /goal stop' },
-  { name: 'usage', desc: 'Show token usage, limits, and banked resets' },
-  { name: 'reset', desc: 'Use a banked reset to refill your limits' },
+  { name: 'usage', desc: 'Show Creds balance, active passes, and history' },
+  { name: 'creds', desc: 'Show Creds balance, active passes, and ledger' },
+  { name: 'claim', desc: 'Claim your daily UTC Creds' },
   { name: 'init', desc: 'Create AGENTS.md project notes' },
   { name: 'cwd', desc: 'Change workspace folder' },
   { name: 'new', desc: 'Start a new chat tab' },
@@ -41,8 +43,8 @@ const state = {
   authenticated: false,
   online: false,
   savedEmail: '',
-  version: '1.3.0',
-  cliVersion: '1.3.0',
+  version: '1.4.0',
+  cliVersion: '1.4.0',
   platform: '',
   cwd: '',
   computerAvailable: false,
@@ -53,6 +55,7 @@ const state = {
     showReasoning: false,
     showWork: false,
     computerUse: false,
+    autoUnlockModels: false,
     mode: 'build',
     reasoning: 'off',
     chatTimeoutSec: 180,
@@ -61,7 +64,8 @@ const state = {
   },
   me: null,
   models: [],
-  defaultModel: 'gatita-fast',
+  defaultModel: 'gatita-light',
+  updateRequired: null,
   folders: [],
   chats: [],
   openTabIds: [],
@@ -116,7 +120,20 @@ async function api(path, options = {}) {
     body: options.body ? JSON.stringify(options.body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  if (!res.ok) {
+    const err = new Error(
+      typeof data.error === 'string'
+        ? data.error
+        : (data.error?.message || data.message || `Request failed (${res.status})`),
+    );
+    err.status = res.status;
+    err.code = data.code || data.error?.code || 'request_failed';
+    err.details = data.details || data.error?.details || null;
+    if (res.status === 426 || err.code === 'update_required') {
+      openRequiredUpdateModal(err.details || data);
+    }
+    throw err;
+  }
   return data;
 }
 
@@ -141,6 +158,93 @@ function formatTokens(n) {
   if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
   if (num >= 1_000) return `${(num / 1_000).toFixed(1)}k`;
   return String(num);
+}
+
+const PASS_WARNING_MS = 5 * 60 * 1000;
+
+function formatCreds(amount) {
+  const val = Math.trunc(Number(amount) || 0);
+  return `${val.toLocaleString()} ${Math.abs(val) === 1 ? 'Cred' : 'Creds'}`;
+}
+
+function formatPassCost(cost) {
+  const val = Math.max(0, Math.trunc(Number(cost) || 0));
+  if (val === 0) return 'Free';
+  return val === 1 ? '1 Cred / hr' : `${val} Creds / hr`;
+}
+
+function formatPassLeft(unlockedUntil) {
+  const remaining = Math.max(0, Number(unlockedUntil || 0) - Date.now());
+  if (remaining <= 0) return null;
+  const totalSec = Math.ceil(remaining / 1000);
+  if (totalSec < 60) return 'Active • <1m left';
+  return `Active • ${Math.ceil(remaining / 60_000)}m left`;
+}
+
+function isPassExpiringSoon(unlockedUntil) {
+  const remaining = Number(unlockedUntil || 0) - Date.now();
+  return remaining > 0 && remaining < PASS_WARNING_MS;
+}
+
+function getCredsInfo() {
+  if (state.me?.creds) return state.me.creds;
+  if (state.me?.user && state.me.user.credsBalance !== undefined) {
+    return {
+      balance: Math.max(0, Math.trunc(Number(state.me.user.credsBalance) || 0)),
+      maxBalance: 5000,
+      dailyGrant: Number(state.me?.plan?.dailyCreds || 5),
+      monthlyGrant: Number(state.me?.plan?.monthlyCreds || 0),
+      canClaimDaily: false,
+      dailyClaimedToday: false,
+      atCap: false,
+      activePasses: [],
+      passesByModel: {},
+    };
+  }
+  return null;
+}
+
+function activePassForModel(modelId) {
+  const now = Date.now();
+  const fromMe = state.me?.creds?.passesByModel?.[modelId];
+  if (fromMe && Number(fromMe.unlockedUntil) > now) return fromMe;
+  const model = state.models.find((m) => m.id === modelId);
+  if (model?.activePass && Number(model.activePass.unlockedUntil) > now) return model.activePass;
+  return null;
+}
+
+function formatTxReason(tx) {
+  const modelId = tx?.meta?.modelId;
+  const modelName = modelId ? (state.models.find((m) => m.id === modelId)?.name || modelId) : '';
+  switch (tx?.reason) {
+    case 'signup_bonus': return 'Sign-up bonus';
+    case 'daily_claim': return 'Daily Creds claim';
+    case 'monthly_plan': return `Monthly ${tx?.meta?.tierId ? String(tx.meta.tierId).toUpperCase() : 'plan'} grant`;
+    case 'pass_unlock': return modelName ? `1h pass: ${modelName}` : 'Model pass unlock';
+    case 'referral': return 'Referral bonus';
+    case 'admin_adjustment': return tx?.meta?.kind === 'pass_auto_refund' ? `Auto-refund: ${modelName || 'pass'}` : 'Creds adjustment';
+    default: return String(tx?.reason || 'Creds update');
+  }
+}
+
+async function claimDailyCredsFromUi() {
+  if (!state.authenticated) {
+    openLoginModal();
+    return;
+  }
+  const btn = $('dailyClaimBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api('/api/creds/daily-claim', { method: 'POST' });
+    if (res.me) state.me = res.me;
+    if (Array.isArray(res.models)) state.models = res.models;
+    renderHeader();
+    showToast(`Claimed +${res.credited} Creds! Balance: ${formatCreds(res.balance)}.`);
+  } catch (err) {
+    showToast(err.message, err.code === 'daily_already_claimed' || err.code === 'creds_cap_reached' ? 'warning' : 'danger');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function playSoftChime(double = false) {
@@ -409,17 +513,54 @@ function renderHeader() {
   $('planLabel').textContent = planId === 'free' ? planName : `✦ ${planName}`;
   $('planBtn').classList.toggle('plan-free', planId === 'free');
 
-  // Usage remaining
-  const windows = state.me?.quota?.windows || [];
-  const worst = windows.reduce((acc, w) => (!acc || (w.percent || 0) > (acc.percent || 0) ? w : acc), null);
-  if (worst) {
-    $('usageBtn').classList.remove('hidden');
-    $('usageLabel').textContent = formatTokens(worst.remaining);
+  // Creds balance & Daily Creds claim button
+  const creds = getCredsInfo();
+  const usageBtn = $('usageBtn');
+  const dailyBtn = $('dailyClaimBtn');
+  if (state.authenticated && creds) {
+    usageBtn.classList.remove('hidden');
+    $('usageLabel').textContent = formatCreds(creds.balance);
+    usageBtn.title = `Balance: ${formatCreds(creds.balance)} (max ${Number(creds.maxBalance || 5000).toLocaleString()})`;
+
+    if (dailyBtn) {
+      if (creds.canClaimDaily) {
+        dailyBtn.classList.remove('hidden');
+        dailyBtn.disabled = false;
+        $('dailyClaimLabel').textContent = `+${creds.dailyGrant} Daily`;
+        dailyBtn.title = `Claim +${creds.dailyGrant} daily Creds`;
+      } else if (creds.atCap) {
+        dailyBtn.classList.remove('hidden');
+        dailyBtn.disabled = false;
+        $('dailyClaimLabel').textContent = `Max ${Number(creds.maxBalance || 5000).toLocaleString()}`;
+        dailyBtn.title = 'Balance is at the Creds cap. Spend Creds before claiming more.';
+      } else {
+        dailyBtn.classList.add('hidden');
+      }
+    }
   } else {
-    $('usageBtn').classList.add('hidden');
+    usageBtn.classList.add('hidden');
+    dailyBtn?.classList.add('hidden');
   }
 
-  $('modelLabel').textContent = currentModel().name || currentModel().id;
+  const curMod = currentModel();
+  $('modelLabel').textContent = curMod.name || curMod.id;
+  const passPill = $('modelPassPill');
+  if (passPill) {
+    const cost = Number(curMod.passCost ?? 0);
+    const activePass = activePassForModel(curMod.id);
+    if (cost === 0) {
+      passPill.textContent = 'Free';
+      passPill.className = 'pass-countdown cost-hint';
+    } else if (activePass) {
+      const label = formatPassLeft(activePass.unlockedUntil);
+      const expiring = isPassExpiringSoon(activePass.unlockedUntil);
+      passPill.textContent = label || 'Active';
+      passPill.className = `pass-countdown${expiring ? ' expiring' : ''}`;
+    } else {
+      passPill.textContent = formatPassCost(cost);
+      passPill.className = 'pass-countdown cost-hint';
+    }
+  }
   $('onlineDot').classList.toggle('online', Boolean(state.online && state.authenticated));
 
   const displayName = state.authenticated
@@ -431,7 +572,7 @@ function renderHeader() {
   const sub = $('accountPlanSub');
   if (sub) {
     sub.textContent = state.authenticated
-      ? `${plan?.displayName || 'Free'}${worst ? ` · ${formatTokens(worst.remaining)} left` : ''}`
+      ? `${plan?.displayName || 'Free'}${creds ? ` · ${formatCreds(creds.balance)}` : ''}`
       : 'Connect your Gatita account';
   }
 
@@ -1181,6 +1322,14 @@ function openSettingsModal() {
         </div>
         ${state.computerAvailable ? swToggle(Boolean(c.computerUse)) : '<span class="badge badge-off">Unavailable</span>'}
       </div>
+      ${state.computerAvailable ? `
+      <div class="setting-row" data-open-sub="setup">
+        <div>
+          <div class="setting-label">App setup &amp; permissions</div>
+          <div class="setting-detail">Grant Screen Recording, Accessibility, and test the overlay upfront</div>
+        </div>
+        <span class="kbd">Setup →</span>
+      </div>` : ''}
 
       <div class="modal-divider"></div>
       <div class="modal-section-label">Integrations &amp; Updates</div>
@@ -1239,6 +1388,13 @@ function openSettingsModal() {
               const next = !state.config.computerUse;
               await updateConfig({ computerUse: next });
               showToast(`Computer use ${next ? 'enabled' : 'disabled'}. Every action asks approval.`, next ? 'warning' : 'success');
+              if (next) {
+                const perm = await api('/api/computer/permissions').catch(() => null);
+                if (perm && !perm.ready) {
+                  openComputerSetupModal();
+                  return;
+                }
+              }
             } else {
               await updateConfig({ [key]: state.config[key] === false ? true : !state.config[key] });
             }
@@ -1250,6 +1406,7 @@ function openSettingsModal() {
         }
         const sub = e.target.closest('[data-open-sub]');
         if (sub) {
+          if (sub.dataset.openSub === 'setup') openComputerSetupModal();
           if (sub.dataset.openSub === 'permissions') openPermissionsModal();
           if (sub.dataset.openSub === 'mcp') openMcpModal();
           if (sub.dataset.openSub === 'updates') openUpdatesModal();
@@ -1297,25 +1454,87 @@ function openPermissionsModal() {
 
 function openModelsModal() {
   const curId = currentModel().id;
+  const creds = getCredsInfo();
+  const autoUnlock = Boolean(state.config.autoUnlockModels);
   const listHtml = state.models.length
-    ? state.models.map((m) => `
+    ? state.models.map((m) => {
+      const cost = Number(m.passCost ?? 0);
+      const pass = activePassForModel(m.id);
+      const isSelected = m.id === curId;
+      const costBadge = cost === 0
+        ? '<span class="badge badge-on">Free</span>'
+        : `<span class="badge badge-off">${escapeHtml(formatPassCost(cost))}</span>`;
+      let statusBadge = '';
+      if (pass) {
+        const left = formatPassLeft(pass.unlockedUntil) || 'Active';
+        const expiring = isPassExpiringSoon(pass.unlockedUntil);
+        statusBadge = `<span class="pass-countdown${expiring ? ' expiring' : ''}">${escapeHtml(left)}</span>`;
+      } else if (cost > 0) {
+        statusBadge = `<button class="btn btn-sm" data-unlock-model="${escapeHtml(m.id)}" type="button">Unlock</button>`;
+      }
+      const pickBadge = isSelected
+        ? '<span class="badge badge-accent">Selected</span>'
+        : '';
+      return `
       <div class="setting-row" data-pick-model="${escapeHtml(m.id)}">
         <div>
           <div class="setting-label">${escapeHtml(m.name || m.id)}</div>
-          <div class="setting-detail">${escapeHtml(m.id)}${m.contextWindow ? ` · ${formatTokens(m.contextWindow)} context` : ''}${m.locked ? ' · Upgrade required' : ''}</div>
+          <div class="setting-detail">${escapeHtml(m.description || m.id)}${m.contextWindow ? ` · ${formatTokens(m.contextWindow)} ctx` : ''}</div>
         </div>
-        <span class="badge ${m.locked ? 'badge-off' : m.id === curId ? 'badge-accent' : 'badge-off'}">${m.locked ? 'Locked' : m.id === curId ? 'Active' : 'Use'}</span>
-      </div>
-    `).join('')
+        <div class="model-row-right">
+          ${costBadge}
+          ${statusBadge}
+          ${pickBadge}
+        </div>
+      </div>`;
+    }).join('')
     : '<div class="setting-detail" style="padding:12px;">Sign in to load Gatita models.</div>';
 
+  const autoRow = `
+    <div class="modal-divider"></div>
+    <div class="setting-row" id="toggleAutoUnlockRow">
+      <div>
+        <div class="setting-label">Auto-unlock models next time</div>
+        <div class="setting-detail">Automatically spend Creds when sending with a locked model</div>
+      </div>
+      <span class="switch ${autoUnlock ? 'on' : ''}"></span>
+    </div>
+  `;
+
   openModal({
-    title: 'Models',
-    subtitle: currentModel().name || curId,
-    bodyHtml: listHtml,
-    footer: 'Click a model to switch · Esc to close',
+    title: 'Gatita Models',
+    subtitle: creds ? `${formatCreds(creds.balance)} available` : (currentModel().name || curId),
+    bodyHtml: listHtml + autoRow,
+    footer: '1-hour unlimited passes · Click a model to select · Esc to close',
     onBind: (body, signal) => {
       body.addEventListener('click', async (e) => {
+        if (e.target.closest('#toggleAutoUnlockRow')) {
+          await updateConfig({ autoUnlockModels: !state.config.autoUnlockModels });
+          openModelsModal();
+          return;
+        }
+        const unlockBtn = e.target.closest('[data-unlock-model]');
+        if (unlockBtn) {
+          e.stopPropagation();
+          const id = unlockBtn.dataset.unlockModel;
+          const model = state.models.find((m) => m.id === id);
+          if (!model) return;
+          const balance = getCredsInfo()?.balance ?? 0;
+          openUnlockPassModal({
+            model,
+            cost: Number(model.passCost ?? 0),
+            balance,
+            onUnlocked: async () => {
+              await updateConfig({ defaultModel: id });
+              if (state.activeChatId) {
+                await api(`/api/chats/${encodeURIComponent(state.activeChatId)}`, { method: 'PATCH', body: { model: id } });
+              }
+              await refreshBootstrap();
+              showToast(`Unlocked ${model.name} for 1 hour!`);
+            },
+          });
+          return;
+        }
         const row = e.target.closest('[data-pick-model]');
         if (!row) return;
         const id = row.dataset.pickModel;
@@ -1325,7 +1544,118 @@ function openModelsModal() {
         }
         await refreshBootstrap();
         closeModal();
-        showToast(`Model set to ${id}`);
+        showToast(`Model set to ${state.models.find((m) => m.id === id)?.name || id}`);
+      }, { signal });
+    },
+  });
+}
+
+function openUnlockPassModal({ model, cost, balance, onUnlocked }) {
+  const creds = getCredsInfo();
+  const currentBalance = Math.max(0, Math.trunc(Number(balance ?? creds?.balance ?? 0)));
+  const passCost = Math.max(0, Math.trunc(Number(cost ?? model?.passCost ?? 0)));
+  const canAfford = currentBalance >= passCost;
+  const modelName = model?.name || model?.id || 'this model';
+  const afterBalance = Math.max(0, currentBalance - passCost);
+  const canClaimDaily = Boolean(creds?.canClaimDaily);
+
+  openModal({
+    title: canAfford ? `Unlock ${modelName}` : 'Not enough Creds',
+    subtitle: `${formatPassCost(passCost)} · unlimited messages for 60m`,
+    bodyHtml: canAfford
+      ? `
+        <div class="setting-detail" style="margin-bottom:10px;color:var(--text);">
+          Unlock <strong>${escapeHtml(modelName)}</strong> for 1 hour (${escapeHtml(formatCreds(passCost))})?
+        </div>
+        <div class="unlock-summary-card">
+          <div class="unlock-summary-row"><span>Pass duration</span><strong>1 hour (unlimited)</strong></div>
+          <div class="unlock-summary-row"><span>Cost</span><strong>${escapeHtml(formatCreds(passCost))}</strong></div>
+          <div class="unlock-summary-row"><span>Balance after unlock</span><strong>${escapeHtml(formatCreds(currentBalance))} -> ${escapeHtml(formatCreds(afterBalance))}</strong></div>
+        </div>
+        <label class="unlock-checkbox-row">
+          <input type="checkbox" id="autoUnlockCheckbox" ${state.config.autoUnlockModels ? 'checked' : ''} />
+          <span>Auto-unlock next time</span>
+        </label>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button class="btn" id="cancelUnlockBtn" type="button">Cancel</button>
+          <button class="btn btn-primary" id="confirmUnlockBtn" type="button">Unlock (${escapeHtml(formatCreds(passCost))})</button>
+        </div>
+      `
+      : `
+        <div class="setting-detail" style="margin-bottom:12px;color:var(--text);">
+          You need <strong>${escapeHtml(formatCreds(passCost))}</strong> to unlock <strong>${escapeHtml(modelName)}</strong> for 1 hour, and you currently have <strong>${escapeHtml(formatCreds(currentBalance))}</strong>.
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;">
+          ${canClaimDaily ? `<button class="btn btn-primary" id="unlockClaimDailyBtn" type="button">Claim +${creds.dailyGrant} Daily Creds</button>` : ''}
+          <button class="btn" id="switchLightBtn" type="button">Switch to Gatita Light (Free)</button>
+          <button class="btn" id="unlockUpgradeBtn" type="button">Upgrade Plan ↗</button>
+        </div>
+      `,
+    footer: 'Esc to close',
+    onBind: (body, signal) => {
+      $('cancelUnlockBtn')?.addEventListener('click', closeModal, { signal });
+      $('unlockUpgradeBtn')?.addEventListener('click', () => {
+        openExternalUrl('https://gatita.tech/api#plan');
+      }, { signal });
+      $('switchLightBtn')?.addEventListener('click', async () => {
+        await updateConfig({ defaultModel: 'gatita-light' });
+        if (state.activeChatId) {
+          await api(`/api/chats/${encodeURIComponent(state.activeChatId)}`, { method: 'PATCH', body: { model: 'gatita-light' } });
+        }
+        await refreshBootstrap();
+        closeModal();
+        showToast('Switched to Gatita Light (Free).');
+      }, { signal });
+      $('unlockClaimDailyBtn')?.addEventListener('click', async () => {
+        await claimDailyCredsFromUi();
+        const freshBalance = getCredsInfo()?.balance ?? 0;
+        openUnlockPassModal({ model, cost: passCost, balance: freshBalance, onUnlocked });
+      }, { signal });
+      $('confirmUnlockBtn')?.addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        btn.textContent = 'Unlocking…';
+        try {
+          const wantsAuto = Boolean($('autoUnlockCheckbox')?.checked);
+          if (wantsAuto !== Boolean(state.config.autoUnlockModels)) {
+            await updateConfig({ autoUnlockModels: wantsAuto });
+          }
+          const res = await api('/api/passes/unlock', { method: 'POST', body: { modelId: model.id } });
+          if (res.me) state.me = res.me;
+          if (Array.isArray(res.models)) state.models = res.models;
+          renderHeader();
+          closeModal();
+          if (typeof onUnlocked === 'function') await onUnlocked(res);
+        } catch (err) {
+          btn.disabled = false;
+          btn.textContent = `Unlock (${formatCreds(passCost)})`;
+          showToast(err.message, 'danger');
+        }
+      }, { signal });
+    },
+  });
+}
+
+function openRequiredUpdateModal(details = {}) {
+  state.updateRequired = details;
+  const minVer = details.minVersion || details.latestVersion || 'latest';
+  const curVer = details.currentVersion || state.version;
+  const downloadUrl = details.desktopUrl || details.downloadUrl || 'https://github.com/gatitotech/studio-desktop/releases';
+  openModal({
+    title: 'Update Required',
+    subtitle: `v${curVer} -> v${minVer}`,
+    bodyHtml: `
+      <div class="setting-detail" style="margin-bottom:12px;color:var(--text);">
+        ${escapeHtml(details.message || `Gatita Studio v${minVer} is required to continue using the Creds economy and 1-hour model passes.`)}
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button class="btn btn-primary" id="reqUpdateDownloadBtn" type="button">Download Update ↗</button>
+      </div>
+    `,
+    footer: 'Update Gatita Studio to reconnect',
+    onBind: (body, signal) => {
+      $('reqUpdateDownloadBtn')?.addEventListener('click', () => {
+        openExternalUrl(downloadUrl);
       }, { signal });
     },
   });
@@ -1404,69 +1734,91 @@ function openLoginModal(initialMode = 'credentials') {
 
 async function openUsageModal() {
   openModal({
-    title: 'Usage & Limits',
+    title: 'Creds & Passes',
     subtitle: 'loading…',
-    bodyHtml: '<div class="setting-detail">Fetching quota and banked resets…</div>',
+    bodyHtml: '<div class="setting-detail">Fetching Creds balance and active passes…</div>',
   });
   try {
-    const [data, resetsData] = await Promise.all([
-      api('/api/usage'),
-      api('/api/resets').catch(() => null),
-    ]);
-    const windows = data.me?.quota?.windows || [];
-    const rows = windows.length
-      ? windows.map((w) => {
-        const pct = Math.min(100, Math.round(w.percent || 0));
-        return `<div class="setting-row static" style="flex-direction:column;align-items:stretch;">
-          <div style="display:flex;justify-content:space-between;">
-            <span class="setting-label">${escapeHtml(w.label || w.name || 'Window')}</span>
-            <span class="setting-detail">${formatTokens(w.used)} / ${formatTokens(w.limit)} (${pct}%)</span>
-          </div>
-          <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-        </div>`;
-      }).join('')
-      : '<div class="setting-detail">No active quota windows reported.</div>';
+    const data = await api('/api/creds');
+    if (data.me) state.me = data.me;
+    if (Array.isArray(data.models)) state.models = data.models;
+    renderHeader();
 
-    const banked = Number(resetsData?.banked ?? resetsData?.available ?? data.me?.bankedResets ?? 0);
-    const resetBlock = `
-      <div class="modal-divider"></div>
-      <div class="setting-row static">
+    const creds = data.creds || getCredsInfo() || {};
+    const balance = Math.max(0, Math.trunc(Number(creds.balance || 0)));
+    const maxBalance = Math.max(50, Math.trunc(Number(creds.maxBalance || 5000)));
+    const planName = state.me?.plan?.displayName || 'Free';
+    const dailyGrant = Number(creds.dailyGrant || state.me?.plan?.dailyCreds || 5);
+    const monthlyGrant = Number(creds.monthlyGrant || state.me?.plan?.monthlyCreds || 0);
+    const activePasses = Array.isArray(creds.activePasses)
+      ? creds.activePasses.filter((p) => Number(p.unlockedUntil) > Date.now())
+      : [];
+    const transactions = Array.isArray(creds.transactions) ? creds.transactions : [];
+
+    const claimActionHtml = creds.canClaimDaily
+      ? `<button class="btn btn-primary" id="modalDailyClaimBtn" type="button">Claim +${dailyGrant} Creds</button>`
+      : creds.atCap
+        ? `<span class="badge badge-warn">Max ${maxBalance.toLocaleString()}</span>`
+        : '<span class="badge badge-off">Claimed today</span>';
+
+    const heroHtml = `
+      <div class="creds-hero-card">
         <div>
-          <div class="setting-label">Banked resets</div>
-          <div class="setting-detail">${banked > 0 ? `${banked} banked reset${banked === 1 ? '' : 's'} available` : 'No banked resets available right now'}</div>
+          <div class="creds-hero-balance">${escapeHtml(formatCreds(balance))}</div>
+          <div class="creds-hero-cap">Cap: ${maxBalance.toLocaleString()} Creds · +${dailyGrant}/day${monthlyGrant > 0 ? ` · +${monthlyGrant.toLocaleString()}/mo` : ''}</div>
         </div>
-        ${banked > 0 ? '<button class="btn btn-primary" id="useResetBtn">Refill limits</button>' : '<span class="badge badge-off">0</span>'}
+        ${claimActionHtml}
       </div>
     `;
 
+    const passesHtml = `
+      <div class="modal-section-label">Active 1-Hour Passes</div>
+      ${activePasses.length
+        ? activePasses.map((p) => {
+          const mod = state.models.find((m) => m.id === p.modelId);
+          const left = formatPassLeft(p.unlockedUntil) || 'Active';
+          const expiring = isPassExpiringSoon(p.unlockedUntil);
+          return `<div class="setting-row static">
+            <div>
+              <div class="setting-label">${escapeHtml(mod?.name || p.modelId)}</div>
+              <div class="setting-detail">Unlimited messages until ${new Date(p.unlockedUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
+            </div>
+            <span class="pass-countdown${expiring ? ' expiring' : ''}">${escapeHtml(left)}</span>
+          </div>`;
+        }).join('')
+        : '<div class="setting-detail" style="padding:4px 2px 10px;">No paid passes active right now. Gatita Light is always free.</div>'}
+    `;
+
+    const txHtml = `
+      <div class="modal-divider"></div>
+      <div class="modal-section-label">Recent Cred Activity</div>
+      ${transactions.length
+        ? `<div class="cred-tx-list">${transactions.slice(0, 12).map((tx) => {
+          const amt = Math.trunc(Number(tx.amount || 0));
+          const sign = amt > 0 ? '+' : '';
+          const cls = amt >= 0 ? 'pos' : 'neg';
+          return `<div class="cred-tx-row">
+            <span>${escapeHtml(formatTxReason(tx))}</span>
+            <span class="cred-tx-amount ${cls}">${sign}${amt}</span>
+          </div>`;
+        }).join('')}</div>`
+        : '<div class="setting-detail">No Cred transactions yet.</div>'}
+    `;
+
     openModal({
-      title: 'Usage & Limits',
-      subtitle: data.me?.plan?.displayName || 'Free',
-      bodyHtml: rows + resetBlock,
-      footer: 'Esc to close',
+      title: 'Creds & Passes',
+      subtitle: planName,
+      bodyHtml: heroHtml + passesHtml + txHtml,
+      footer: 'Daily Creds reset at midnight UTC · Esc to close',
       onBind: (body, signal) => {
-        $('useResetBtn')?.addEventListener('click', () => {
-          openConfirmModal({
-            title: 'Use banked reset',
-            message: 'Consume 1 banked reset to refill your current usage limits?',
-            confirmLabel: 'Refill now',
-            onConfirm: async () => {
-              try {
-                const res = await api('/api/resets/consume', { method: 'POST' });
-                if (res.me) state.me = res.me;
-                renderHeader();
-                showToast('Usage limits refilled!');
-                openUsageModal();
-              } catch (err) {
-                showToast(err.message, 'danger');
-              }
-            },
-          });
+        $('modalDailyClaimBtn')?.addEventListener('click', async () => {
+          await claimDailyCredsFromUi();
+          openUsageModal();
         }, { signal });
       },
     });
   } catch (err) {
-    openModal({ title: 'Usage & Limits', bodyHtml: `<div class="setting-detail" style="color:var(--danger);">${escapeHtml(err.message)}</div>` });
+    openModal({ title: 'Creds & Passes', bodyHtml: `<div class="setting-detail" style="color:var(--danger);">${escapeHtml(err.message)}</div>` });
   }
 }
 
@@ -1505,18 +1857,217 @@ async function previewComputerOverlay() {
     step(820, { type: 'click', nx: 280, ny: 340, button: 'left', count: 1 });
     step(1180, { type: 'drag', fromNx: 280, fromNy: 340, toNx: 680, toNy: 560, durationMs: 650 });
     step(2050, { type: 'move', nx: 520, ny: 460, durationMs: 420 });
-    step(2620, { type: 'key', keys: 'CMD+L' });
+    step(2550, { type: 'key', keys: 'CMD+SPACE' });
+    step(3100, { type: 'type', characters: 12, preview: 'hello gatita' });
+    step(4200, { type: 'move', nx: 720, ny: 300, durationMs: 500 });
+    step(5100, { type: 'click', nx: 720, ny: 300, button: 'left', count: 2 });
+    step(5900, { type: 'gesture', points: [{ nx: 720, ny: 300 }, { nx: 560, ny: 620 }, { nx: 320, ny: 480 }], durationMs: 850 });
+    step(7100, { type: 'move', nx: 500, ny: 500, durationMs: 450 });
     const stopTid = setTimeout(() => {
       if (!computerOverlayActive) return;
       computerOverlayActive = false;
       invoke('computer_overlay_stop').catch(() => {});
-    }, 3400);
+    }, 8500);
     overlayPreviewTimers.push(stopTid);
   } catch (err) {
     computerOverlayActive = false;
     console.error('Overlay preview failed:', err);
     showToast(`Overlay error: ${err?.message || err}`, 'danger');
   }
+}
+
+async function openComputerSetupModal() {
+  try { localStorage.setItem('gatita_setup_seen', '1'); } catch { /* ignore */ }
+  const inTauri = Boolean(tauriInvoke());
+  const isMac = state.platform === 'darwin' || document.body.classList.contains('platform-macos');
+  const isLinux = state.platform === 'linux' || document.body.classList.contains('platform-linux');
+
+  const renderSetup = (perm) => {
+    const p = perm?.permissions || {};
+    const ready = Boolean(perm?.ready);
+    const hasScreen = Boolean(p.screenRecording);
+    const hasAccess = Boolean(p.accessibility);
+    const compOn = Boolean(state.config.computerUse);
+
+    let stepsHtml = '';
+    if (isMac) {
+      const grantedCount = (hasScreen ? 1 : 0) + (hasAccess ? 1 : 0);
+      stepsHtml = `
+        <div class="modal-section-label">macOS Permissions (${grantedCount}/2 granted)</div>
+        <div class="setting-row static">
+          <div>
+            <div class="setting-label">1. Screen Recording</div>
+            <div class="setting-detail">Lets Gatita capture your screen and specific background app windows</div>
+          </div>
+          ${hasScreen
+            ? '<span class="badge badge-on">✓ Granted</span>'
+            : '<button class="btn btn-primary" type="button" data-grant-perm="screenRecording">Grant access</button>'}
+        </div>
+        <div class="setting-row static">
+          <div>
+            <div class="setting-label">2. Accessibility</div>
+            <div class="setting-detail">Lets Gatita click, drag, type, press shortcuts, and target background apps</div>
+          </div>
+          ${hasAccess
+            ? '<span class="badge badge-on">✓ Granted</span>'
+            : '<button class="btn btn-primary" type="button" data-grant-perm="accessibility">Grant access</button>'}
+        </div>
+        ${!hasScreen ? '<div class="setting-detail" style="padding:2px 6px;color:var(--muted);">Tip: macOS may ask you to quit &amp; reopen Gatita Studio once after toggling Screen Recording on.</div>' : ''}
+      `;
+    } else if (isLinux) {
+      const tools = perm?.tools || {};
+      stepsHtml = `
+        <div class="modal-section-label">Linux Desktop Tools (${escapeHtml(perm?.sessionType || 'x11')})</div>
+        <div class="setting-row static">
+          <div>
+            <div class="setting-label">1. Screenshot tool</div>
+            <div class="setting-detail">${tools.screenshot ? `Detected: <code>${escapeHtml(tools.screenshot)}</code>` : 'Not found — install <code>maim</code> / <code>scrot</code> (X11) or <code>grim</code> (Wayland)'}</div>
+          </div>
+          ${hasScreen ? '<span class="badge badge-on">✓ Ready</span>' : '<span class="badge badge-danger">Missing</span>'}
+        </div>
+        <div class="setting-row static">
+          <div>
+            <div class="setting-label">2. Input automation tool</div>
+            <div class="setting-detail">${tools.input ? `Detected: <code>${escapeHtml(tools.input)}</code>` : 'Not found — install <code>xdotool</code> (X11) or <code>ydotool</code> (Wayland)'}</div>
+          </div>
+          ${hasAccess ? '<span class="badge badge-on">✓ Ready</span>' : '<span class="badge badge-danger">Missing</span>'}
+        </div>
+        ${!ready && perm?.hint ? `<div class="setting-detail" style="padding:4px 6px;"><code>${escapeHtml(perm.hint)}</code></div>` : ''}
+      `;
+    } else {
+      stepsHtml = `
+        <div class="modal-section-label">Windows Permissions</div>
+        <div class="setting-row static">
+          <div>
+            <div class="setting-label">Desktop &amp; background window control</div>
+            <div class="setting-detail">Ready out of the box — Windows requires no extra privacy toggles</div>
+          </div>
+          <span class="badge badge-on">✓ Ready</span>
+        </div>
+      `;
+    }
+
+    const overlayStepHtml = inTauri ? `
+      <div class="modal-divider"></div>
+      <div class="modal-section-label">Visual Indicator &amp; Safety</div>
+      <div class="setting-row static">
+        <div>
+          <div class="setting-label">Screen overlay &amp; global <code>Esc</code> cancel</div>
+          <div class="setting-detail">Verify the orange edge vignette &amp; smooth Gatita cursor stay locked across Desktop, Mission Control, and Fullscreen apps</div>
+        </div>
+        <button class="btn" id="setupTestOverlayBtn" type="button">Test overlay</button>
+      </div>` : '';
+
+    const actionsHtml = `
+      <div class="modal-divider"></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:2px 4px;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          ${isMac && !ready ? '<button class="btn" id="setupGrantAllBtn" type="button">Open System Settings</button>' : ''}
+          <button class="btn" id="setupRecheckBtn" type="button">Re-check</button>
+        </div>
+        <div style="display:flex;gap:8px;">
+          ${!compOn && state.computerAvailable
+            ? `<button class="btn btn-primary" id="setupEnableCompBtn" type="button">${ready ? 'Enable Computer Use' : 'Enable anyway'}</button>`
+            : '<button class="btn btn-primary" id="setupDoneBtn" type="button">Done</button>'}
+        </div>
+      </div>
+    `;
+
+    const container = $('setupBodyContainer');
+    if (container) {
+      container.innerHTML = stepsHtml + overlayStepHtml + actionsHtml;
+    }
+    const subEl = $('modalSubtitle');
+    if (subEl) {
+      subEl.textContent = ready ? 'all permissions granted' : 'action needed';
+    }
+  };
+
+  let currentPerm = null;
+  let polling = false;
+  const refreshPerm = async () => {
+    if (polling) return;
+    polling = true;
+    try {
+      const next = await api('/api/computer/permissions');
+      const changed = JSON.stringify(next?.permissions) !== JSON.stringify(currentPerm?.permissions) || next?.ready !== currentPerm?.ready;
+      currentPerm = next;
+      if (changed) renderSetup(currentPerm);
+    } catch {
+      // Ignore transient check errors while modal is open.
+    } finally {
+      polling = false;
+    }
+  };
+
+  openModal({
+    title: 'App Setup & Permissions',
+    subtitle: 'checking…',
+    bodyHtml: '<div id="setupBodyContainer"><div class="setting-detail" style="padding:8px 4px;">Checking system permissions…</div></div>',
+    footer: 'Updates automatically as you grant access · Esc to close',
+    onBind: (body, signal) => {
+      refreshPerm();
+      const pollId = setInterval(() => {
+        if (signal.aborted) {
+          clearInterval(pollId);
+          return;
+        }
+        refreshPerm();
+      }, 1600);
+      signal.addEventListener('abort', () => clearInterval(pollId), { once: true });
+
+      body.addEventListener('click', async (e) => {
+        const grantBtn = e.target.closest('[data-grant-perm]');
+        if (grantBtn) {
+          const permKey = grantBtn.dataset.grantPerm;
+          grantBtn.disabled = true;
+          grantBtn.textContent = 'Opening…';
+          try {
+            currentPerm = await api('/api/computer/permissions/request', { method: 'POST', body: { permission: permKey } });
+            renderSetup(currentPerm);
+            showToast('Opened System Settings — toggle Gatita Studio on.', 'warning');
+          } catch (err) {
+            showToast(err.message, 'danger');
+            renderSetup(currentPerm);
+          }
+          return;
+        }
+        if (e.target.closest('#setupGrantAllBtn')) {
+          try {
+            currentPerm = await api('/api/computer/permissions/request', { method: 'POST', body: { permission: 'all' } });
+            renderSetup(currentPerm);
+            showToast('Opened System Settings Privacy pane.', 'warning');
+          } catch (err) {
+            showToast(err.message, 'danger');
+          }
+          return;
+        }
+        if (e.target.closest('#setupRecheckBtn')) {
+          currentPerm = null;
+          await refreshPerm();
+          showToast(currentPerm?.ready ? 'All permissions granted!' : 'Permissions refreshed.');
+          return;
+        }
+        if (e.target.closest('#setupTestOverlayBtn')) {
+          previewComputerOverlay();
+          return;
+        }
+        if (e.target.closest('#setupEnableCompBtn')) {
+          try {
+            await updateConfig({ computerUse: true });
+            showToast('Computer use enabled.', 'success');
+            closeModal();
+          } catch (err) {
+            showToast(err.message, 'danger');
+          }
+          return;
+        }
+        if (e.target.closest('#setupDoneBtn')) {
+          closeModal();
+        }
+      }, { signal });
+    },
+  });
 }
 
 function openComputerModal() {
@@ -1526,10 +2077,10 @@ function openComputerModal() {
   const isMac = state.platform === 'darwin' || document.body.classList.contains('platform-macos');
   const isLinux = state.platform === 'linux' || document.body.classList.contains('platform-linux');
   const platformNote = isMac
-    ? '<div class="setting-detail">• <b>macOS permissions:</b> Requires Screen Recording &amp; Accessibility access in <b>System Settings → Privacy &amp; Security</b>.</div>'
+    ? '<div class="setting-detail">• <b>Background &amp; window capture:</b> Captures specific app windows even behind other windows, and can target background apps via PID events without stealing focus.</div>'
     : isLinux
-      ? '<div class="setting-detail">• <b>Linux tools:</b> Uses <code>scrot</code>/<code>maim</code> + <code>xdotool</code> on X11, or <code>grim</code> + <code>ydotool</code> on Wayland.</div>'
-      : '';
+      ? '<div class="setting-detail">• <b>Linux tools:</b> Uses <code>maim</code>/<code>scrot</code> + <code>xdotool</code> on X11 (supports window capture &amp; background targeting), or <code>grim</code> + <code>ydotool</code> on Wayland.</div>'
+      : '<div class="setting-detail">• <b>Background &amp; window capture:</b> Captures covered app windows via DWM <code>PrintWindow</code> and can target background windows via <code>PostMessage</code> without stealing focus.</div>';
   const overlayRowHtml = inTauri ? `
       <div class="modal-divider"></div>
       <div class="setting-row static">
@@ -1539,6 +2090,18 @@ function openComputerModal() {
         </div>
         <button class="btn" id="compTestOverlayBtn" type="button">Test overlay</button>
       </div>` : '';
+  const setupRowHtml = avail ? `
+      <div class="modal-divider"></div>
+      <div class="setting-row" id="compSetupRow">
+        <div>
+          <div class="setting-label">App setup &amp; permissions</div>
+          <div class="setting-detail" id="compPermSummary">Checking OS permissions…</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="badge badge-off" id="compPermBadge">Checking</span>
+          <span class="kbd">Setup →</span>
+        </div>
+      </div>` : '';
   openModal({
     title: 'Computer Use',
     subtitle: avail ? (on ? 'enabled' : 'disabled') : 'unavailable',
@@ -1546,16 +2109,16 @@ function openComputerModal() {
       <div class="setting-row ${avail ? '' : 'static'}" id="compToggleRow">
         <div>
           <div class="setting-label">Desktop control</div>
-          <div class="setting-detail">${avail ? 'Dedicated server computer-use specialist model orchestrating high-res screenshots, 0–1000 rulers, zoom regions, app focusing, and gestures' : 'Computer use helper is unavailable on this system'}</div>
+          <div class="setting-detail">${avail ? 'Dedicated server computer-use specialist model orchestrating high-res screenshots, 0–1000 rulers, zoom regions, app targeting, and gestures' : 'Computer use helper is unavailable on this system'}</div>
         </div>
         ${avail ? `<span class="switch ${on ? 'on' : ''}"></span>` : '<span class="badge badge-off">Unavailable</span>'}
-      </div>${overlayRowHtml}
+      </div>${setupRowHtml}${overlayRowHtml}
       <div class="modal-divider"></div>
       <div class="setting-row static" style="flex-direction:column;align-items:flex-start;gap:6px;">
         <div class="setting-label">Capabilities</div>
         <div class="setting-detail">• <b>Orchestrator &amp; specialist:</b> Your active model plans and communicates with the dedicated desktop specialist via <code>computer_use</code>.</div>
-        <div class="setting-detail">• <b>All screen sizes &amp; DPI:</b> High-res screenshots with non-occluding <code>0–1000</code> 4-edge rulers, zoom regions, and multi-monitor/Retina awareness.</div>
-        <div class="setting-detail">• <b>App targeting &amp; gestures:</b> Focus/open specific apps cleanly, plus smooth drag, swipe, and waypoint gestures with user cursor preservation.</div>
+        <div class="setting-detail">• <b>All screen sizes &amp; DPI:</b> High-res screenshots with non-occluding <code>0–1000</code> 4-edge rulers, zoom regions, and per-app window screenshots.</div>
+        <div class="setting-detail">• <b>App targeting &amp; gestures:</b> Focus/open or interact with apps in the background, plus smooth drag, swipe, and waypoint gestures with user cursor preservation.</div>
         ${platformNote}
       </div>
       <div class="modal-divider"></div>
@@ -1564,18 +2127,40 @@ function openComputerModal() {
         <div class="setting-detail">Every computer action asks for your explicit approval before executing unless you allow the <code>computer</code> group in Tool Approvals. Press <code>Esc</code> anytime to cancel active control.</div>
       </div>
     `,
-    footer: 'Click toggle to enable/disable · Esc to close',
+    footer: 'Click toggle to enable/disable · /setup for permissions · Esc to close',
     onBind: (body, signal) => {
       $('compTestOverlayBtn')?.addEventListener('click', (e) => {
         e.stopPropagation();
         previewComputerOverlay();
       }, { signal });
+      $('compSetupRow')?.addEventListener('click', () => openComputerSetupModal(), { signal });
       if (!avail) return;
+      api('/api/computer/permissions').then((perm) => {
+        if (signal.aborted) return;
+        const badge = $('compPermBadge');
+        const summary = $('compPermSummary');
+        if (badge) {
+          badge.className = `badge ${perm.ready ? 'badge-on' : 'badge-accent'}`;
+          badge.textContent = perm.ready ? '✓ Ready' : 'Setup needed';
+        }
+        if (summary) {
+          summary.textContent = perm.ready
+            ? 'Screen capture & input permissions granted'
+            : (isMac ? 'Grant Screen Recording & Accessibility in one click' : 'Install required desktop helper tools');
+        }
+      }).catch(() => {});
       $('compToggleRow')?.addEventListener('click', async () => {
         try {
           const next = !state.config.computerUse;
           await updateConfig({ computerUse: next });
           showToast(`Computer use ${next ? 'enabled' : 'disabled'}.`, next ? 'warning' : 'success');
+          if (next) {
+            const perm = await api('/api/computer/permissions').catch(() => null);
+            if (perm && !perm.ready) {
+              openComputerSetupModal();
+              return;
+            }
+          }
           openComputerModal();
         } catch (err) {
           showToast(err.message, 'danger');
@@ -1918,7 +2503,7 @@ function openHelpModal() {
       <div class="modal-divider"></div>
       <div class="modal-section-label">Slash Commands</div>
       <div class="setting-detail" style="padding:4px 12px;line-height:1.7;">
-        <code>/computer</code> · <code>/update</code> · <code>/mcp</code> · <code>/skills</code> · <code>/plugins</code> · <code>/permissions</code> · <code>/reset</code> · <code>/init</code> · <code>/plan</code> · <code>/build</code> · <code>/goal</code> · <code>/timeout</code> · <code>/theme</code> · <code>/compact</code>
+        <code>/creds</code> · <code>/claim</code> · <code>/computer</code> · <code>/update</code> · <code>/mcp</code> · <code>/skills</code> · <code>/plugins</code> · <code>/permissions</code> · <code>/init</code> · <code>/plan</code> · <code>/build</code> · <code>/goal</code> · <code>/timeout</code> · <code>/theme</code> · <code>/compact</code>
       </div>
     `,
     footer: 'Esc to close',
@@ -1964,6 +2549,7 @@ function openPaletteModal() {
     { tab: 'quick', ico: '⚙', label: 'Settings', hint: 'Ctrl ,', run: () => openSettingsModal() },
     { tab: 'quick', ico: '◇', label: state.config.mode === 'plan' ? 'Switch to Build mode' : 'Switch to Plan mode', hint: 'Shift Tab', run: () => togglePlanMode() },
     { tab: 'quick', ico: '⌖', label: `Computer use (${state.config.computerUse ? 'on' : 'off'})`, hint: '/computer', run: () => openComputerModal() },
+    { tab: 'quick', ico: '🛡', label: 'App setup & permissions', hint: '/setup', run: () => openComputerSetupModal() },
     { tab: 'quick', ico: '⏱', label: `Timeout (${state.config.chatTimeoutLabel || '180s'})`, hint: '/timeout', run: () => cycleTimeout() },
     { tab: 'workspace', ico: '⌂', label: 'Change workspace folder', hint: '/cwd', run: () => openWorkspaceModal() },
     { tab: 'workspace', ico: '🔌', label: `MCP servers (${state.mcp?.servers?.length || 0})`, hint: '/mcp', run: () => openMcpModal() },
@@ -1972,7 +2558,8 @@ function openPaletteModal() {
     { tab: 'workspace', ico: '✓', label: 'Tasks & progress', hint: '', run: () => openTodosModal() },
     { tab: 'workspace', ico: '📝', label: 'Create AGENTS.md', hint: '/init', run: () => handleSlashCommand('/init') },
     { tab: 'workspace', ico: '⇳', label: 'Compact conversation', hint: '/compact', run: () => compactChat() },
-    { tab: 'workspace', ico: '◔', label: 'Usage, limits & resets', hint: '/usage', run: () => openUsageModal() },
+    { tab: 'workspace', ico: '◔', label: 'Creds & model passes', hint: '/creds', run: () => openUsageModal() },
+    { tab: 'workspace', ico: '✦', label: 'Claim daily Creds', hint: '/claim', run: () => claimDailyCredsFromUi() },
     { tab: 'workspace', ico: '↑', label: 'Check for updates', hint: '/update', run: () => openUpdatesModal() },
     { tab: 'workspace', ico: '●', label: state.authenticated ? 'Account settings' : 'Sign in', hint: '/login', run: () => openLoginModal() },
     ...state.themeNames.map((t) => ({
@@ -2299,7 +2886,54 @@ async function handleSlashCommand(raw) {
     case 'm': openModelsModal(); return true;
     case 'permissions': openPermissionsModal(); return true;
     case 'usage':
-    case 'reset': openUsageModal(); return true;
+    case 'creds': openUsageModal(); return true;
+    case 'reset':
+      showToast('Banked resets were replaced by Creds. Use /claim or /creds.');
+      openUsageModal();
+      return true;
+    case 'claim': await claimDailyCredsFromUi(); return true;
+    case 'admin': {
+      const parts = arg.split(/\s+/).filter(Boolean);
+      const sub = (parts.shift() || '').toLowerCase();
+      if (sub === 'grant' || sub === 'grant-creds' || sub === 'creds' || sub === 'give') {
+        const target = (parts.shift() || '').toLowerCase();
+        const amount = Math.trunc(Number(parts.shift()));
+        const reason = parts.join(' ').trim();
+        const audiences = new Set(['all', 'paid', 'free', 'plus', 'pro']);
+        if (!target || !Number.isFinite(amount) || amount < 1) {
+          showToast('Usage: /admin grant <email|all|paid|free|plus|pro> <amount> [reason]');
+          return true;
+        }
+        const body = audiences.has(target)
+          ? { audience: target, amount, reason }
+          : target.includes('@')
+            ? { email: target, amount, reason }
+            : null;
+        if (!body) {
+          showToast('Provide an email or audience (all, paid, free, plus, pro).');
+          return true;
+        }
+        try {
+          const res = await api('/api/admin/creds/grant', { method: 'POST', body });
+          if (res.me) {
+            state.me = res.me;
+            state.creds = res.me.creds || state.creds;
+          }
+          renderTopbar();
+          const r = res.result || {};
+          if (body.audience) {
+            showToast(`Granted +${amount} Creds (${r.totalCredited ?? amount} total) across ${r.creditedRecipients ?? r.recipients ?? '?'} ${body.audience} accounts.`);
+          } else {
+            showToast(`Granted +${r.credited ?? amount} Creds to ${target}. Balance: ${r.balance ?? '?'}.`);
+          }
+        } catch (err) {
+          showToast(err.message || 'Could not grant Creds.');
+        }
+        return true;
+      }
+      showToast('Admin usage: /admin grant <email|all|paid|free|plus|pro> <amount> [reason]');
+      return true;
+    }
     case 'login':
     case 'account': openLoginModal(argLower === 'key' ? 'token' : 'credentials'); return true;
     case 'cwd': openWorkspaceModal(); return true;
@@ -2378,9 +3012,16 @@ async function handleSlashCommand(raw) {
       showToast(`Sounds ${next ? 'on' : 'off'}.`);
       return true;
     }
+    case 'setup':
+      await openComputerSetupModal();
+      return true;
     case 'computer': {
       if (!argLower || argLower === 'status') {
         openComputerModal();
+        return true;
+      }
+      if (argLower === 'setup' || argLower === 'permissions') {
+        await openComputerSetupModal();
         return true;
       }
       if (argLower === 'test' || argLower === 'overlay') {
@@ -2388,13 +3029,17 @@ async function handleSlashCommand(raw) {
         return true;
       }
       if (argLower !== 'on' && argLower !== 'off') {
-        showToast('Use /computer on, /computer off, /computer test, or /computer status.', 'warning');
+        showToast('Use /computer on, /computer off, /computer setup, /computer test, or /computer status.', 'warning');
         return true;
       }
       try {
         const enable = argLower === 'on';
         await updateConfig({ computerUse: enable });
         showToast(`Computer use ${enable ? 'enabled' : 'disabled'}.`, enable ? 'warning' : 'success');
+        if (enable) {
+          const perm = await api('/api/computer/permissions').catch(() => null);
+          if (perm && !perm.ready) openComputerSetupModal();
+        }
       } catch (err) {
         showToast(err.message, 'danger');
       }
@@ -2500,6 +3145,22 @@ async function sendPrompt(textOverride, extra = {}) {
     return;
   }
 
+  const activeModel = currentModel();
+  const modelPassCost = Number(activeModel?.passCost ?? 0);
+  const hasPass = modelPassCost === 0 || Boolean(activePassForModel(activeModel.id));
+  if (!hasPass && !extra.skipPassPrompt) {
+    const balance = getCredsInfo()?.balance ?? 0;
+    if (!state.config.autoUnlockModels || balance < modelPassCost) {
+      openUnlockPassModal({
+        model: activeModel,
+        cost: modelPassCost,
+        balance,
+        onUnlocked: () => sendPrompt(text, { ...extra, skipPassPrompt: true }),
+      });
+      return;
+    }
+  }
+
   const images = [...state.attachments];
   if (textOverride === undefined) {
     input.value = '';
@@ -2533,12 +3194,26 @@ async function sendPrompt(textOverride, extra = {}) {
         images,
         mode: state.config.mode,
         reasoning: currentChat()?.reasoning || state.config.reasoning || 'off',
+        autoUnlock: Boolean(state.config.autoUnlockModels || extra.skipPassPrompt),
         goal: extra.goal !== undefined ? extra.goal : state.activeGoal,
       },
     });
   } catch (err) {
     state.running = false;
     stopElapsedTimer();
+    if (err.status === 402 || err.code === 'pass_required' || err.code === 'insufficient_creds') {
+      state.messages.pop();
+      renderAll();
+      const d = err.details || {};
+      const mod = state.models.find((m) => m.id === d.modelId) || currentModel();
+      openUnlockPassModal({
+        model: mod,
+        cost: d.cost ?? mod?.passCost ?? 0,
+        balance: d.balance ?? getCredsInfo()?.balance ?? 0,
+        onUnlocked: () => sendPrompt(text, { ...extra, skipPassPrompt: true }),
+      });
+      return;
+    }
     renderAll();
     showToast(err.message, 'danger');
   }
@@ -2753,6 +3428,20 @@ function connectEvents() {
     });
   });
   on('error', (ev) => {
+    if (ev.code === 'update_required') {
+      openRequiredUpdateModal(ev.details || ev);
+      return;
+    }
+    if (ev.code === 'pass_required' || ev.code === 'insufficient_creds') {
+      const d = ev.details || {};
+      const mod = state.models.find((m) => m.id === d.modelId) || currentModel();
+      openUnlockPassModal({
+        model: mod,
+        cost: d.cost ?? mod?.passCost ?? 0,
+        balance: d.balance ?? getCredsInfo()?.balance ?? 0,
+      });
+      return;
+    }
     showToast(ev.message || 'Gatita encountered an error.', 'danger');
     setFlash(ev.message || 'error');
   });
@@ -2766,6 +3455,8 @@ function connectEvents() {
       clearOverlayPreviewTimers();
       tauriInvoke()?.('computer_overlay_stop')?.catch?.(() => {});
     }
+    if (ev?.me) state.me = ev.me;
+    if (Array.isArray(ev?.models)) state.models = ev.models;
     if (ev?.pendingPlan !== undefined) state.pendingPlan = ev.pendingPlan;
     state.stream = { text: '', reasoning: '', tools: [] };
     stopElapsedTimer();
@@ -2780,6 +3471,11 @@ function bindEvents() {
   $('sidebarToggle').addEventListener('click', () => $('sidebar').classList.toggle('collapsed'));
   $('cwdBtn').addEventListener('click', openWorkspaceModal);
   $('planBtn').addEventListener('click', () => openExternalUrl('https://gatita.tech/api#plan'));
+  $('dailyClaimBtn')?.addEventListener('click', () => {
+    const creds = getCredsInfo();
+    if (creds?.canClaimDaily) claimDailyCredsFromUi();
+    else openUsageModal();
+  });
   $('usageBtn').addEventListener('click', openUsageModal);
   $('modelBtn').addEventListener('click', openModelsModal);
   $('settingsBtn').addEventListener('click', openSettingsModal);
@@ -3372,12 +4068,29 @@ async function init() {
   connectEvents();
   try {
     await refreshBootstrap();
-    if (!state.authenticated) openLoginModal();
+    if (!state.authenticated) {
+      openLoginModal();
+    } else if (state.computerAvailable && !localStorage.getItem('gatita_setup_seen')) {
+      api('/api/computer/permissions')
+        .then((perm) => {
+          if (perm && !perm.ready) openComputerSetupModal();
+          else {
+            try { localStorage.setItem('gatita_setup_seen', '1'); } catch { /* ignore */ }
+          }
+        })
+        .catch(() => {});
+    }
+    setInterval(() => {
+      if (state.authenticated) renderHeader();
+    }, 15_000);
     setTimeout(async () => {
       try {
         const info = await api('/api/update/check');
         state.updateStatus = info;
         renderHeader();
+        if (info?.required || info?.desktopUpdate?.required) {
+          openRequiredUpdateModal(info.desktopUpdate || info);
+        }
       } catch {
         // Silent background update check.
       }

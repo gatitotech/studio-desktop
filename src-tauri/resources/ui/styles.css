@@ -2249,9 +2249,128 @@ body.is-fullscreen .window-resize-handles {
 }
 
 .badge-on { background: var(--success-soft); color: var(--success); }
+.badge-warn { background: var(--warning-soft); color: var(--warning); }
 .badge-off { background: var(--surface-3); color: var(--muted); }
 .badge-accent { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-line); }
 .badge-danger { background: var(--danger-soft); color: var(--danger); }
+
+.pill-claim {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-line);
+  font-weight: 600;
+}
+.pill-claim:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.pill-claim:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.pass-countdown {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--success-soft);
+  color: var(--success);
+  white-space: nowrap;
+}
+.pass-countdown.expiring {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+.pass-countdown.cost-hint {
+  background: var(--surface-3);
+  color: var(--muted);
+}
+
+.model-row-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.creds-hero-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  margin-bottom: 12px;
+}
+.creds-hero-balance {
+  font-size: 24px;
+  font-weight: 700;
+  color: var(--text-strong);
+  line-height: 1.15;
+}
+.creds-hero-cap {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.unlock-summary-card {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.unlock-summary-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 13px;
+  color: var(--text-soft);
+}
+.unlock-summary-row strong {
+  color: var(--text-strong);
+}
+.unlock-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+  margin: 8px 0 14px;
+}
+.unlock-checkbox-row input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+}
+.cred-tx-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 190px;
+  overflow-y: auto;
+}
+.cred-tx-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  background: var(--surface-2);
+}
+.cred-tx-amount.pos { color: var(--success); font-weight: 600; }
+.cred-tx-amount.neg { color: var(--text-soft); font-weight: 600; }
 
 /* Segmented Pill Switcher (exact gatita.tech .chart-periods) */
 .segmented {

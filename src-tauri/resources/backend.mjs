@@ -22,7 +22,7 @@ var API_PREFIX = `/${API_VERSION}`;
 var DEFAULT_STUDIO_PATH = "/studio";
 var DEFAULT_SERVER_URL = `https://api.gatita.tech${DEFAULT_STUDIO_PATH}`;
 var CLIENT_NAME = "gatita-studio";
-var CLIENT_VERSION = "1.3.0";
+var CLIENT_VERSION = "1.4.0";
 var USER_AGENT = `${CLIENT_NAME}/${CLIENT_VERSION}`;
 var EVENT = Object.freeze({
   START: "start",
@@ -41,7 +41,13 @@ var ERROR_CODE = Object.freeze({
   FORBIDDEN: "forbidden",
   NOT_FOUND: "not_found",
   ACCOUNT_BANNED: "account_banned",
+  EMAIL_NOT_VERIFIED: "email_not_verified",
+  UPDATE_REQUIRED: "update_required",
   QUOTA_EXCEEDED: "quota_exceeded",
+  PASS_REQUIRED: "pass_required",
+  INSUFFICIENT_CREDS: "insufficient_creds",
+  DAILY_ALREADY_CLAIMED: "daily_already_claimed",
+  CREDS_CAP_REACHED: "creds_cap_reached",
   RATE_LIMITED: "rate_limited",
   MODEL_NOT_FOUND: "model_not_found",
   MODEL_LOCKED: "model_locked",
@@ -80,7 +86,9 @@ var FEATURES = Object.freeze({
   plugins: true,
   skills: true,
   folders: true,
-  usageLimits: true
+  usageLimits: false,
+  creds: true,
+  modelPasses: true
 });
 
 // src/shared/util.js
@@ -277,7 +285,8 @@ function chatTimeoutMsFromConfig(config) {
 }
 var CONFIG_DEFAULTS = {
   serverUrl: DEFAULT_SERVER_URL,
-  defaultModel: "gatita-fast",
+  defaultModel: "gatita-light",
+  autoUnlockModels: false,
   reasoning: "off",
   theme: "dark",
   animations: true,
@@ -420,9 +429,10 @@ function parseSseBlock(block) {
     return { event, data: { raw: text } };
   }
 }
-function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = "", timeoutMs = 3e4, chatTimeoutMs = 18e4, fetchImpl } = {}) {
+function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = "", clientType = "cli", timeoutMs = 3e4, chatTimeoutMs = 18e4, fetchImpl } = {}) {
   const baseUrl = String(serverUrl || DEFAULT_SERVER_URL).replace(/\/+$/, "");
   const fetchFn = fetchImpl || fetch;
+  const normalizedClientType = clientType === "desktop" ? "desktop" : "cli";
   let activeChatTimeoutMs = chatTimeoutMs;
   const client = {
     baseUrl,
@@ -447,6 +457,7 @@ function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = "", timeoutMs
           accept: "application/json",
           "user-agent": USER_AGENT,
           "x-gatita-client": CLIENT_VERSION,
+          "x-gatita-client-type": normalizedClientType,
           "x-request-id": requestId,
           ...headers
         };
@@ -499,24 +510,29 @@ function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = "", timeoutMs
     usage(days = 30, options = {}) {
       return client.request(`/usage?days=${encodeURIComponent(days)}`, options);
     },
-    usageResets(options) {
-      return client.request("/usage/resets", options);
+    creds(options) {
+      return client.request("/creds", options);
     },
-    consumeReset(options) {
-      return client.request("/usage/reset", { method: "POST", body: {}, ...options });
+    passes(options) {
+      return client.request("/passes", options);
     },
-    adminGrantResets({ email, userId, audience, count = 1, reason = "" } = {}, options = {}) {
-      const body = { count, reason };
+    unlockPass(modelId, options = {}) {
+      return client.request("/passes/unlock", { method: "POST", body: { modelId }, ...options });
+    },
+    claimDailyCreds(options = {}) {
+      return client.request("/creds/daily-claim", { method: "POST", body: {}, ...options });
+    },
+    adminGrantCreds({ email, userId, audience, amount, reason = "", referenceId = null } = {}, options = {}) {
+      const body = { amount, reason };
       if (audience) body.audience = audience;
       if (email) body.email = email;
       if (userId != null) body.userId = userId;
-      return client.request("/admin/banked-resets", { method: "POST", body, ...options });
+      if (referenceId) body.referenceId = referenceId;
+      return client.request("/admin/creds/grant", { method: "POST", body, ...options });
     },
-    adminCreateReset({ audience = "all", reason = "" } = {}, options = {}) {
-      return client.request("/admin/resets", { method: "POST", body: { audience, reason }, ...options });
-    },
-    adminListResets(options) {
-      return client.request("/admin/resets", options);
+    adminListCredGrants({ limit = 30 } = {}, options = {}) {
+      const query = limit ? `?limit=${encodeURIComponent(limit)}` : "";
+      return client.request(`/admin/creds/grants${query}`, options);
     },
     models(options) {
       return client.request("/models", options);
@@ -554,6 +570,7 @@ function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = "", timeoutMs
             authorization: client.token ? `Bearer ${client.token}` : "",
             "user-agent": USER_AGENT,
             "x-gatita-client": CLIENT_VERSION,
+            "x-gatita-client-type": normalizedClientType,
             "x-request-id": requestId
           },
           body: JSON.stringify(bodyPayload),
@@ -648,19 +665,19 @@ function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = "", timeoutMs
       }
       return { text, reasoning: reasoningText, toolCalls, usage, done, requestId };
     },
-    streamChat({ messages, tools = [], model, reasoning = "off", maxTokens, sessionId, signal, timeoutMs: timeoutMs2, onEvent = () => {
+    streamChat({ messages, tools = [], model, reasoning = "off", maxTokens, sessionId, autoUnlock = false, signal, timeoutMs: timeoutMs2, onEvent = () => {
     } }) {
       return client.streamEndpoint(
         "/chat/completions",
-        { messages, tools, model, reasoning, maxTokens, sessionId },
+        { messages, tools, model, reasoning, maxTokens, sessionId, ...autoUnlock ? { autoUnlock: true } : {} },
         { signal, timeoutMs: timeoutMs2, onEvent, requestPrefix: "chat" }
       );
     },
-    streamComputerChat({ messages, tools = [], reasoning, maxTokens, sessionId, context, signal, timeoutMs: timeoutMs2, onEvent = () => {
+    streamComputerChat({ messages, tools = [], reasoning, maxTokens, sessionId, context, autoUnlock = false, signal, timeoutMs: timeoutMs2, onEvent = () => {
     } }) {
       return client.streamEndpoint(
         "/computer/completions",
-        { messages, tools, reasoning, maxTokens, sessionId, context },
+        { messages, tools, reasoning, maxTokens, sessionId, context, ...autoUnlock ? { autoUnlock: true } : {} },
         { signal, timeoutMs: timeoutMs2, onEvent, requestPrefix: "cu" }
       );
     }
@@ -2032,6 +2049,7 @@ async function runAgent({
           reasoning,
           maxTokens: maxOutput,
           sessionId: chatId,
+          autoUnlock: Boolean(config?.autoUnlockModels),
           signal,
           timeoutMs: chatTimeoutMsFromConfig(config),
           onEvent: (event, data) => {
@@ -3707,6 +3725,7 @@ function createComputerAgentManager({ computer, config, api = null, getApi = nul
             messages: prunedMessages,
             tools: workerToolDefs,
             sessionId: session.chatId || session.id,
+            autoUnlock: Boolean(config?.autoUnlockModels),
             signal,
             timeoutMs: chatTimeoutMsFromConfig(config),
             onEvent: (event, data) => {
@@ -4483,6 +4502,7 @@ function createComputerController({ config, onActivity = null }) {
     return n;
   }
   async function takeScreenshot({
+    app,
     fullScreen = false,
     monitor,
     region,
@@ -4495,8 +4515,9 @@ function createComputerController({ config, onActivity = null }) {
     enabled();
     const useCols = clampGridSize(cols, 4, 26, DEFAULT_GRID_COLS);
     const useRows = clampGridSize(rows, 4, 20, DEFAULT_GRID_ROWS);
+    const targetApp = String(app || "").trim();
     let crop = null;
-    if (region) {
+    if (region && !targetApp) {
       const base = await ensureFrame();
       const regionBox = parseRegionRef(region, { cols: base.cols, rows: base.rows });
       crop = resolveCropPixels(regionBox, base);
@@ -4504,7 +4525,11 @@ function createComputerController({ config, onActivity = null }) {
     const dir = shotDirectory();
     fs6.mkdirSync(dir, { recursive: true });
     const outputPath = path8.join(dir, `shot-${Date.now()}.png`);
-    emitActivity({ type: "status", label: region ? "Zooming region" : "Viewing screen" });
+    if (targetApp) {
+      emitActivity({ type: "app", app: targetApp, action: "capture" });
+    } else {
+      emitActivity({ type: "status", label: region ? "Zooming region" : "Viewing screen" });
+    }
     const payload = {
       action: "screenshot",
       outputPath,
@@ -4518,11 +4543,15 @@ function createComputerController({ config, onActivity = null }) {
     const lc = activeLastClickPayload();
     if (lc) payload.lastClick = lc;
     if (virtualCursor) payload.virtualCursor = { ...virtualCursor };
+    if (targetApp) payload.app = targetApp;
     if (Number.isInteger(monitor)) payload.monitor = monitor;
     if (crop) payload.crop = crop;
     const result = await runPlatformHelper(payload);
     cleanOldShots();
-    updateFrameFromShot({ ...result, fullScreen: Boolean(fullScreen) }, Boolean(crop));
+    const isWindowCapture = Boolean(targetApp || result.targetApp);
+    if (result.targetApp?.app) activeApp = result.targetApp.app;
+    else if (targetApp) activeApp = targetApp;
+    updateFrameFromShot({ ...result, fullScreen: Boolean(fullScreen) }, Boolean(crop || isWindowCapture));
     const encoded = encodeImageDataUrl(result.path || outputPath, result.mediaType);
     return {
       ...result,
@@ -4537,6 +4566,7 @@ function createComputerController({ config, onActivity = null }) {
     const delayMs = Math.max(0, Math.min(5e3, Math.round(Number(options.screenshotDelayMs ?? 250))));
     if (delayMs > 0) await sleep(delayMs);
     return takeScreenshot({
+      app: options.background ? options.app || activeApp : options.screenshotApp,
       grid: options.grid,
       cols: options.cols,
       rows: options.rows,
@@ -4573,15 +4603,21 @@ function createComputerController({ config, onActivity = null }) {
     if (targetApp) activeApp = res.app || targetApp;
     return res;
   }
-  async function maybeFocusTargetApp(app) {
-    const name = String(app || "").trim();
-    if (!name) return;
+  async function maybeFocusTargetApp(app, background = false) {
+    const name = String(app || (background ? activeApp : "") || "").trim();
+    if (!name) return null;
+    if (background) {
+      activeApp = name;
+      emitActivity({ type: "app", app: name, action: "background" });
+      return { app: name, background: true };
+    }
     await focusApp(name, { launch: false });
     await sleep(120);
+    return null;
   }
   async function dragInternal(options = {}) {
     enabled();
-    await maybeFocusTargetApp(options.app);
+    const bg = await maybeFocusTargetApp(options.app, Boolean(options.background));
     const fromPt = await resolveStepTarget({
       cell: options.fromCell,
       nx: options.fromNx,
@@ -4622,16 +4658,49 @@ function createComputerController({ config, onActivity = null }) {
       toY: toPt.y,
       button,
       durationMs,
-      preserveCursor: true
+      preserveCursor: true,
+      ...bg ? { app: bg.app, background: true } : {}
     });
     virtualCursor = { x: toPt.x, y: toPt.y };
     recordClick(toPt.x, toPt.y);
     const screenshot = await maybeFollowupScreenshot(options);
     return screenshot ? { ...res, screenshot } : res;
   }
+  async function checkPermissions() {
+    if (!currentPlatformSupported || !fs6.existsSync(COMPUTER_HELPER_PATH)) {
+      return {
+        ok: true,
+        platform: process.platform,
+        ready: false,
+        available: false,
+        permissions: { screenRecording: false, accessibility: false }
+      };
+    }
+    try {
+      const res = await runPlatformHelper({ action: "check_permissions" }, { timeoutMs: 8e3 });
+      return { ...res, available: true };
+    } catch (err) {
+      return {
+        ok: false,
+        platform: process.platform,
+        ready: false,
+        available: true,
+        error: err?.message || "Permission check failed.",
+        permissions: { screenRecording: false, accessibility: false }
+      };
+    }
+  }
+  async function requestPermissions(permission = "all") {
+    if (!currentPlatformSupported || !fs6.existsSync(COMPUTER_HELPER_PATH)) {
+      throw new ToolError("computer_unsupported", `Computer use is not supported on ${process.platform}.`);
+    }
+    return runPlatformHelper({ action: "request_permissions", permission }, { timeoutMs: 12e3 });
+  }
   return {
     available: currentPlatformSupported && fs6.existsSync(COMPUTER_HELPER_PATH),
     enabled: Boolean(config.computerUse),
+    checkPermissions,
+    requestPermissions,
     setActive(active, meta = {}) {
       const next = Boolean(active);
       if (next) {
@@ -4671,14 +4740,15 @@ function createComputerController({ config, onActivity = null }) {
     },
     async click(options = {}) {
       enabled();
-      await maybeFocusTargetApp(options.app);
+      const bg = await maybeFocusTargetApp(options.app, Boolean(options.background));
       const button = options.button || "left";
       const count = Math.max(1, Math.min(3, Math.trunc(Number(options.count) || (options.doubleClick ? 2 : 1))));
       const payload = {
         action: "click",
         button,
         count,
-        preserveCursor: true
+        preserveCursor: true,
+        ...bg ? { app: bg.app, background: true } : {}
       };
       let pt = null;
       if (hasAnyTarget(options)) {
@@ -4704,12 +4774,13 @@ function createComputerController({ config, onActivity = null }) {
     },
     async scroll(options = {}) {
       enabled();
-      await maybeFocusTargetApp(options.app);
+      const bg = await maybeFocusTargetApp(options.app, Boolean(options.background));
       const payload = {
         action: "scroll",
         clicks: options.clicks,
         horizontal: Boolean(options.horizontal),
-        preserveCursor: true
+        preserveCursor: true,
+        ...bg ? { app: bg.app, background: true } : {}
       };
       let pt = null;
       if (hasAnyTarget(options)) {
@@ -4731,28 +4802,38 @@ function createComputerController({ config, onActivity = null }) {
     },
     async type(text, options = {}) {
       enabled();
-      await maybeFocusTargetApp(options.app);
+      const bg = await maybeFocusTargetApp(options.app, Boolean(options.background));
       const charDelayMs = options.charDelayMs ?? 6;
       const str = String(text ?? "");
       emitActivity({ type: "type", characters: str.length, preview: str.slice(0, 24) });
-      const res = await runPlatformHelper({ action: "type", text: str, charDelayMs });
+      const res = await runPlatformHelper({
+        action: "type",
+        text: str,
+        charDelayMs,
+        ...bg ? { app: bg.app, background: true } : {}
+      });
       const screenshot = await maybeFollowupScreenshot(options);
       return screenshot ? { ...res, screenshot } : res;
     },
     async key(keys, options = {}) {
       enabled();
-      await maybeFocusTargetApp(options.app);
+      const bg = await maybeFocusTargetApp(options.app, Boolean(options.background));
       const holdMs = options.holdMs ?? 35;
       await suppressEscIfNeeded(keys);
       emitActivity({ type: "key", keys: String(keys || "") });
-      const res = await runPlatformHelper({ action: "key", keys, holdMs });
+      const res = await runPlatformHelper({
+        action: "key",
+        keys,
+        holdMs,
+        ...bg ? { app: bg.app, background: true } : {}
+      });
       const screenshot = await maybeFollowupScreenshot(options);
       return screenshot ? { ...res, screenshot } : res;
     },
     drag: dragInternal,
     async gesture(options = {}) {
       enabled();
-      await maybeFocusTargetApp(options.app);
+      const bg = await maybeFocusTargetApp(options.app, Boolean(options.background));
       const rawPoints = Array.isArray(options.points) ? options.points : [];
       if (rawPoints.length < 2) {
         throw new ToolError("bad_arguments", "gesture requires at least 2 points.");
@@ -4780,7 +4861,8 @@ function createComputerController({ config, onActivity = null }) {
         button,
         holdButton,
         durationMs,
-        preserveCursor: true
+        preserveCursor: true,
+        ...bg ? { app: bg.app, background: true } : {}
       });
       const lastPt = pts[pts.length - 1];
       virtualCursor = { x: lastPt.x, y: lastPt.y };
@@ -4790,7 +4872,7 @@ function createComputerController({ config, onActivity = null }) {
     },
     async swipe(options = {}) {
       enabled();
-      await maybeFocusTargetApp(options.app);
+      const bg = await maybeFocusTargetApp(options.app, Boolean(options.background));
       const dir = String(options.direction || "up").trim().toLowerCase();
       if (!["up", "down", "left", "right"].includes(dir)) {
         throw new ToolError("bad_arguments", "swipe direction must be up, down, left, or right.");
@@ -4812,6 +4894,7 @@ function createComputerController({ config, onActivity = null }) {
       else if (dir === "left") endNx = clampNorm(startNorm.nx - dist);
       else if (dir === "right") endNx = clampNorm(startNorm.nx + dist);
       return dragInternal({
+        ...bg ? { app: bg.app, background: true } : {},
         fromNx: startNorm.nx,
         fromNy: startNorm.ny,
         toNx: endNx,
@@ -4988,7 +5071,15 @@ function createComputerController({ config, onActivity = null }) {
         emitActivity({ type: "suppress_esc", durationMs: Math.min(5e3, totalWaitMs + 800) });
         if (typeof onActivity === "function") await sleep(25);
       }
-      emitActivity({ type: "status", label: `Running ${resolvedSteps.length}-step sequence` });
+      const keyStep = resolvedSteps.find((s) => s.action === "key");
+      const typeStep = resolvedSteps.find((s) => s.action === "type");
+      if (keyStep) {
+        emitActivity({ type: "key", keys: keyStep.keys });
+      } else if (typeStep) {
+        emitActivity({ type: "type", characters: typeStep.text.length, preview: typeStep.text.slice(0, 24) });
+      } else {
+        emitActivity({ type: "status", label: `Running ${resolvedSteps.length}-step sequence` });
+      }
       if (pendingClickCoord) {
         await glideCursor(pendingClickCoord, 140);
         recordClick(pendingClickCoord.x, pendingClickCoord.y);
@@ -5051,9 +5142,10 @@ function formatResolutionLine(shot) {
   const origin = frame.left || frame.top ? ` origin (${frame.left},${frame.top})` : "";
   const scaleStr = shot.scale && Number(shot.scale) !== 1 ? ` @${shot.scale}x` : "";
   const monitors = Array.isArray(shot.monitors) && shot.monitors.length > 1 ? ` across ${shot.monitors.length} monitors` : "";
+  const appTag = shot.targetApp?.app ? ` [APP WINDOW: ${shot.targetApp.app}${shot.targetApp.title && shot.targetApp.title !== shot.targetApp.app ? ` \u2014 ${shot.targetApp.title}` : ""} \u2014 nx/ny map inside this window]` : "";
   const zoomTag = shot.isRegion ? " [ZOOMED REGION \u2014 nx/ny map inside this crop]" : "";
   const parts = [
-    `Screenshot ${frame.width}x${frame.height}${origin}${scaleStr}${monitors} (image ${shot.width}x${shot.height})${zoomTag}.`
+    `Screenshot ${frame.width}x${frame.height}${origin}${scaleStr}${monitors} (image ${shot.width}x${shot.height})${appTag}${zoomTag}.`
   ];
   if (shot.cursorX != null && shot.cursorY != null) {
     const cNorm = pointToNormalized(shot.cursorX, shot.cursorY, frame);
@@ -5128,7 +5220,7 @@ function createComputerTool({ computer }) {
       "1. Call screenshot first. Screenshots overlay non-occluding 0\u20131000 gridlines (major 100, minor 50), 4-edge 100..900 rulers, edge A\u2013P / 1\u201310 labels, an orange cursor ring, and a cyan crosshair on the previous click.",
       '2. Prefer exact normalized nx/ny (0\u20131000) read from the 4-edge rulers for buttons/icons/links, OR cell ("E4", "E4:tl", etc.) \u2014 works identically on 720p, 1080p, Retina, 4K, ultrawide, and multi-monitor displays.',
       '3. For small/dense UI controls or after any miss, call screenshot with region (e.g. "D4:G6", "E4", or {nx0, ny0, nx1, ny1}) to zoom in at high resolution; subsequent nx/ny/cell coordinates map inside that zoomed region.',
-      "4. Use list_apps, focus_app, open_app (or the optional `app` parameter on input actions) to target specific apps cleanly, and drag/gesture/swipe for smooth pointer gestures.",
+      '4. Use list_apps, focus_app, open_app, screenshot(app: "<App>") to capture a specific app window even while covered in the background, and pass app + background: true on click/scroll/type/key/drag/gesture/swipe to interact with a background app without stealing focus (if an app ignores background clicks, fall back to focus_app).',
       '5. Use action="sequence" (or screenshotAfter: true on click/type/key/drag/gesture/swipe) to act and immediately receive a fresh screenshot.'
     ].join("\n"),
     parameters: {
@@ -5139,7 +5231,8 @@ function createComputerTool({ computer }) {
           enum: ["screenshot", "click", "move", "drag", "gesture", "swipe", "scroll", "type", "key", "wait", "sequence", "cursor", "info", "list_apps", "focus_app", "open_app"],
           description: "Action to perform."
         },
-        app: { type: "string", description: "Application name to list/focus/open, or focus before performing click/drag/gesture/swipe/scroll/type/key." },
+        app: { type: "string", description: "Application name to screenshot (even in the background), list/focus/open, or target for click/drag/gesture/swipe/scroll/type/key." },
+        background: { type: "boolean", description: "Send input to `app` in the background without stealing focus or disturbing the user (supported on macOS via PID events, Windows via PostMessage, Linux X11 via xdotool --window; if an app ignores background clicks, fall back to focus_app)." },
         url: { type: "string", description: 'Optional URL or file path to open with action="open_app".' },
         launch: { type: "boolean", description: 'Launch the app if not running (for action="focus_app").' },
         cell: { type: "string", description: 'Grid cell from the screenshot overlay, e.g. "E4", "G7:tl", "B2:bottom".' },
@@ -5229,6 +5322,7 @@ function createComputerTool({ computer }) {
         }
         case "screenshot": {
           const shot = await computer.screenshot({
+            app: args.app,
             fullScreen: args.fullScreen,
             monitor: args.monitor,
             region: args.region,
@@ -5238,7 +5332,7 @@ function createComputerTool({ computer }) {
             maxWidth: args.maxWidth
           });
           return {
-            title: args.region ? `Zoomed screenshot (${typeof args.region === "string" ? args.region : "region"})` : "Took a screenshot",
+            title: args.app ? `Captured ${shot.targetApp?.app || args.app} window` : args.region ? `Zoomed screenshot (${typeof args.region === "string" ? args.region : "region"})` : "Took a screenshot",
             output: formatResolutionLine(shot),
             images: shot.dataUrl ? [{ dataUrl: shot.dataUrl, mediaType: shot.mediaType || "image/png" }] : [],
             meta: {
@@ -5254,7 +5348,8 @@ function createComputerTool({ computer }) {
               isRegion: Boolean(shot.isRegion),
               cursorX: shot.cursorX,
               cursorY: shot.cursorY,
-              activeWindow: shot.activeWindow || null
+              activeWindow: shot.activeWindow || null,
+              targetApp: shot.targetApp || null
             }
           };
         }
@@ -5282,6 +5377,7 @@ function createComputerTool({ computer }) {
         case "click": {
           const result = await computer.click({
             app: args.app,
+            background: Boolean(args.background),
             cell: args.cell,
             nx: args.nx,
             ny: args.ny,
@@ -5302,7 +5398,7 @@ function createComputerTool({ computer }) {
           const shot = result.screenshot;
           return {
             title: formatStepSummary(args),
-            output: `Clicked ${result.button} (x${result.count || 1}) at ${result.x},${result.y}.${shot ? ` ${formatResolutionLine(shot)}` : ""}`,
+            output: `Clicked ${result.button} (x${result.count || 1}) at ${result.x},${result.y}${result.background ? ` in background (${result.app || args.app})` : ""}.${shot ? ` ${formatResolutionLine(shot)}` : ""}`,
             images: shot?.dataUrl ? [{ dataUrl: shot.dataUrl, mediaType: shot.mediaType || "image/png" }] : []
           };
         }
@@ -5311,6 +5407,7 @@ function createComputerTool({ computer }) {
           if (!clicks) throw new ToolError("bad_arguments", "scroll needs a non-zero clicks value.");
           const result = await computer.scroll({
             app: args.app,
+            background: Boolean(args.background),
             cell: args.cell,
             nx: args.nx,
             ny: args.ny,
@@ -5330,7 +5427,7 @@ function createComputerTool({ computer }) {
           const shot = result.screenshot;
           return {
             title: formatStepSummary({ ...args, clicks }),
-            output: `Scrolled ${result.horizontal ? "horizontally" : "vertically"} ${Math.abs(result.clicks)} wheel steps.${shot ? ` ${formatResolutionLine(shot)}` : ""}`,
+            output: `Scrolled ${result.horizontal ? "horizontally" : "vertically"} ${Math.abs(result.clicks)} wheel steps${result.background ? ` in background (${result.app || args.app})` : ""}.${shot ? ` ${formatResolutionLine(shot)}` : ""}`,
             images: shot?.dataUrl ? [{ dataUrl: shot.dataUrl, mediaType: shot.mediaType || "image/png" }] : []
           };
         }
@@ -5340,6 +5437,7 @@ function createComputerTool({ computer }) {
           if (text.length > 1e4) throw new ToolError("too_long", "Text is limited to 10000 characters per action.");
           const result = await computer.type(text, {
             app: args.app,
+            background: Boolean(args.background),
             charDelayMs: args.charDelayMs,
             screenshotAfter: Boolean(args.screenshotAfter),
             screenshotDelayMs: args.screenshotDelayMs,
@@ -5353,7 +5451,7 @@ function createComputerTool({ computer }) {
           const shot = result.screenshot;
           return {
             title: `Typed ${result.characters} characters`,
-            output: `Typed ${result.characters} characters.${shot ? ` ${formatResolutionLine(shot)}` : ""}`,
+            output: `Typed ${result.characters} characters${result.background ? ` in background (${result.app || args.app})` : ""}.${shot ? ` ${formatResolutionLine(shot)}` : ""}`,
             images: shot?.dataUrl ? [{ dataUrl: shot.dataUrl, mediaType: shot.mediaType || "image/png" }] : []
           };
         }
@@ -5362,6 +5460,7 @@ function createComputerTool({ computer }) {
           if (!keys) throw new ToolError("bad_arguments", "key needs a key or combination.");
           const result = await computer.key(keys, {
             app: args.app,
+            background: Boolean(args.background),
             holdMs: args.holdMs,
             screenshotAfter: Boolean(args.screenshotAfter),
             screenshotDelayMs: args.screenshotDelayMs,
@@ -5375,7 +5474,7 @@ function createComputerTool({ computer }) {
           const shot = result.screenshot;
           return {
             title: `Pressed ${result.keys}`,
-            output: `Pressed ${result.keys}.${shot ? ` ${formatResolutionLine(shot)}` : ""}`,
+            output: `Pressed ${result.keys}${result.background ? ` in background (${result.app || args.app})` : ""}.${shot ? ` ${formatResolutionLine(shot)}` : ""}`,
             images: shot?.dataUrl ? [{ dataUrl: shot.dataUrl, mediaType: shot.mediaType || "image/png" }] : []
           };
         }
@@ -5387,6 +5486,7 @@ function createComputerTool({ computer }) {
           }
           const result = await computer.drag({
             app: args.app,
+            background: Boolean(args.background),
             button: args.button || "left",
             fromCell: args.fromCell,
             fromNx: args.fromNx,
@@ -5418,6 +5518,7 @@ function createComputerTool({ computer }) {
         case "gesture": {
           const result = await computer.gesture({
             app: args.app,
+            background: Boolean(args.background),
             points: args.points,
             button: args.button || "left",
             holdButton: args.holdButton,
@@ -5441,6 +5542,7 @@ function createComputerTool({ computer }) {
         case "swipe": {
           const result = await computer.swipe({
             app: args.app,
+            background: Boolean(args.background),
             direction: args.direction,
             distance: args.distance,
             durationMs: args.durationMs,
@@ -7367,12 +7469,18 @@ async function checkForUpdate({ force = false } = {}) {
     return { ...state, checked: false, error: message };
   }
   const version = String(latest?.version || "").trim();
+  const minVersion = String(latest?.minVersion || "").trim() || null;
   const outOfDate = Boolean(version) && compareVersions(version, CLIENT_VERSION) > 0;
+  const required = Boolean(
+    outOfDate && (latest?.required === true || minVersion && compareVersions(minVersion, CLIENT_VERSION) > 0)
+  );
   const nextState = {
     ...state,
     lastCheckAt: now,
     checked: true,
     latestVersion: version,
+    minVersion,
+    required,
     outOfDate,
     tarball: resolveDownloadUrl(latest?.download || latest?.tarball),
     sha256: normalizeSha256(latest?.sha256),
@@ -7387,10 +7495,13 @@ function isOutOfDate(state) {
 }
 function formatUpdateNotice(state) {
   if (!isOutOfDate(state)) return null;
+  const required = Boolean(state?.required);
   return {
     current: CLIENT_VERSION,
     latest: state.latestVersion,
-    message: `Gatita Studio ${state.latestVersion} is available (you have ${CLIENT_VERSION}). Run /update or gatita-studio update to upgrade.`,
+    minVersion: state.minVersion || null,
+    required,
+    message: required ? `Required update: Gatita Studio ${state.latestVersion} is required (you have ${CLIENT_VERSION}). Run /update or gatita-studio update to upgrade.` : `Gatita Studio ${state.latestVersion} is available (you have ${CLIENT_VERSION}). Run /update or gatita-studio update to upgrade.`,
     size: state.size ? formatBytes(state.size) : null
   };
 }
@@ -7826,11 +7937,12 @@ async function createDesktopServer({
   let client = initialClient || createApiClient({
     serverUrl: config.serverUrl,
     token: authToken(config.serverUrl),
+    clientType: "desktop",
     chatTimeoutMs: chatTimeoutMsFromConfig(config)
   });
   let me = null;
   let models = [];
-  let defaultModel = config.defaultModel || "gatita-fast";
+  let defaultModel = config.defaultModel || "gatita-light";
   let online = false;
   let skills = loadSkills({ cwd });
   let plugins = await loadPlugins({ cwd, config });
@@ -8061,6 +8173,7 @@ data: ${JSON.stringify({ ok: true })}
         const nextClient = createApiClient({
           serverUrl: config.serverUrl,
           token: mode === "token" ? String(body.token || "").trim() : "",
+          clientType: "desktop",
           chatTimeoutMs: chatTimeoutMsFromConfig(config)
         });
         let payload;
@@ -8111,12 +8224,55 @@ data: ${JSON.stringify({ ok: true })}
       }
       if (req.method === "GET" && pathname === "/api/usage") {
         if (!client.token) return sendJson(res, 401, { error: "Not signed in." });
-        const [meData, usageData] = await Promise.all([
+        const [meData, usageData, credsData] = await Promise.all([
           client.me({ timeoutMs: 12e3 }),
-          client.usage(30, { timeoutMs: 12e3 }).catch(() => null)
+          client.usage(30, { timeoutMs: 12e3 }).catch(() => null),
+          client.creds({ timeoutMs: 12e3 }).catch(() => null)
         ]);
         me = meData;
-        sendJson(res, 200, { me: meData, usage: usageData });
+        sendJson(res, 200, { me: meData, usage: usageData, creds: credsData || meData?.creds || null });
+        return;
+      }
+      if (req.method === "GET" && pathname === "/api/creds") {
+        if (!client.token) return sendJson(res, 401, { error: "Not signed in." });
+        const credsData = await client.creds({ timeoutMs: 12e3 });
+        await refreshSession();
+        sendJson(res, 200, { creds: credsData, me, models });
+        return;
+      }
+      if (req.method === "POST" && pathname === "/api/passes/unlock") {
+        if (!client.token) return sendJson(res, 401, { error: "Not signed in." });
+        const body = await readJsonBody(req);
+        const modelId = String(body.modelId || body.model || "").trim();
+        if (!modelId) return sendJson(res, 400, { error: "modelId is required." });
+        try {
+          const unlocked = await client.unlockPass(modelId, { timeoutMs: 15e3 });
+          await refreshSession();
+          broadcast("state_change", { reason: "pass_unlocked", modelId });
+          sendJson(res, 200, { ...unlocked, me, models });
+        } catch (err) {
+          sendJson(res, err.status || 400, {
+            error: err.message || "Could not unlock model pass.",
+            code: err.code || "unlock_failed",
+            details: err.details || null
+          });
+        }
+        return;
+      }
+      if (req.method === "POST" && pathname === "/api/creds/daily-claim") {
+        if (!client.token) return sendJson(res, 401, { error: "Not signed in." });
+        try {
+          const claimed = await client.claimDailyCreds({ timeoutMs: 15e3 });
+          await refreshSession();
+          broadcast("state_change", { reason: "daily_claimed" });
+          sendJson(res, 200, { ...claimed, me, models });
+        } catch (err) {
+          sendJson(res, err.status || 400, {
+            error: err.message || "Could not claim daily Creds.",
+            code: err.code || "daily_claim_failed",
+            details: err.details || null
+          });
+        }
         return;
       }
       if (req.method === "PATCH" && pathname === "/api/config") {
@@ -8135,6 +8291,7 @@ data: ${JSON.stringify({ ok: true })}
         if (typeof patch.showWork === "boolean") config.showWork = patch.showWork;
         if (patch.mode === "plan" || patch.mode === "build") config.mode = patch.mode;
         if (patch.defaultModel) config.defaultModel = String(patch.defaultModel);
+        if (typeof patch.autoUnlockModels === "boolean") config.autoUnlockModels = patch.autoUnlockModels;
         if (patch.reasoning) config.reasoning = String(patch.reasoning);
         if (patch.chatTimeoutSec !== void 0) {
           config.chatTimeoutSec = normalizeChatTimeoutSec(patch.chatTimeoutSec);
@@ -8287,14 +8444,33 @@ data: ${JSON.stringify({ ok: true })}
         return;
       }
       if (req.method === "GET" && pathname === "/api/update/check") {
-        const [desktopUpdate, cliState] = await Promise.all([
+        const [desktopUpdate, cliState, serverConfig] = await Promise.all([
           checkDesktopReleaseUpdate(),
-          checkForUpdate({ force: true }).catch((error) => ({ error: String(error?.message || error) }))
+          checkForUpdate({ force: true }).catch((error) => ({ error: String(error?.message || error) })),
+          typeof client.getConfig === "function" ? client.getConfig({ timeoutMs: 8e3 }).catch(() => null) : Promise.resolve(null)
         ]);
+        const minDesktopVersion = serverConfig?.minDesktopVersion || serverConfig?.minClientVersion || null;
+        const minClientVersion = serverConfig?.minClientVersion || cliState?.minVersion || null;
+        const serverRequiresDesktop = Boolean(
+          serverConfig?.updateRequired && minDesktopVersion && compareVersions(minDesktopVersion, DESKTOP_VERSION) > 0
+        );
+        const serverRequiresCli = Boolean(
+          serverConfig?.updateRequired && minClientVersion && compareVersions(minClientVersion, CLIENT_VERSION) > 0
+        );
+        const enrichedDesktopUpdate = {
+          ...desktopUpdate,
+          available: Boolean(desktopUpdate?.available || serverRequiresDesktop),
+          required: serverRequiresDesktop,
+          minVersion: minDesktopVersion,
+          latestVersion: desktopUpdate?.latestVersion || (serverRequiresDesktop ? minDesktopVersion : null),
+          desktopUrl: serverConfig?.desktopUrl || desktopUpdate?.releaseUrl || "https://gatita.tech/studio"
+        };
         const cliNotice = formatUpdateNotice(cliState);
         const cliUpdate = {
-          available: Boolean(cliNotice),
-          latestVersion: cliState?.latestVersion || null,
+          available: Boolean(cliNotice || serverRequiresCli),
+          required: Boolean(cliNotice?.required || serverRequiresCli),
+          minVersion: minClientVersion,
+          latestVersion: cliState?.latestVersion || (serverRequiresCli ? minClientVersion : null),
           tarball: cliState?.tarball || null,
           sha256: cliState?.sha256 || null,
           size: cliNotice?.size || null,
@@ -8304,7 +8480,10 @@ data: ${JSON.stringify({ ok: true })}
         sendJson(res, 200, {
           currentVersion: DESKTOP_VERSION,
           cliVersion: CLIENT_VERSION,
-          desktopUpdate,
+          required: Boolean(enrichedDesktopUpdate.required || cliUpdate.required),
+          minVersion: minDesktopVersion || minClientVersion,
+          desktopUrl: enrichedDesktopUpdate.desktopUrl,
+          desktopUpdate: enrichedDesktopUpdate,
           cliUpdate
         });
         return;
@@ -8361,18 +8540,32 @@ data: ${JSON.stringify({ ok: true })}
         sendJson(res, 200, { removed, ...state });
         return;
       }
-      if (req.method === "GET" && pathname === "/api/resets") {
+      if (req.method === "POST" && pathname === "/api/admin/creds/grant") {
         if (!client.token) return sendJson(res, 401, { error: "Not signed in." });
-        const payload = await client.usageResets({ timeoutMs: 12e3 });
-        sendJson(res, 200, payload);
-        return;
-      }
-      if (req.method === "POST" && pathname === "/api/resets/consume") {
-        if (!client.token) return sendJson(res, 401, { error: "Not signed in." });
-        const result = await client.consumeReset({ timeoutMs: 12e3 });
+        const body = await readJsonBody(req);
+        const result = await client.adminGrantCreds(body, { timeoutMs: 2e4 });
         const freshMe = await client.me({ timeoutMs: 12e3 }).catch(() => me);
         me = freshMe;
         sendJson(res, 200, { result, me: freshMe });
+        return;
+      }
+      if (req.method === "GET" && pathname === "/api/admin/creds/grants") {
+        if (!client.token) return sendJson(res, 401, { error: "Not signed in." });
+        const limit = Number(url2.searchParams.get("limit")) || 30;
+        const payload = await client.adminListCredGrants({ limit }, { timeoutMs: 12e3 });
+        sendJson(res, 200, payload);
+        return;
+      }
+      if (req.method === "GET" && pathname === "/api/computer/permissions") {
+        const status = await computer.checkPermissions();
+        sendJson(res, 200, status);
+        return;
+      }
+      if (req.method === "POST" && pathname === "/api/computer/permissions/request") {
+        const body = await readJsonBody(req);
+        const permission = String(body.permission || "all");
+        const status = await computer.requestPermissions(permission);
+        sendJson(res, 200, status);
         return;
       }
       if (req.method === "POST" && pathname === "/api/init") {
@@ -8480,6 +8673,27 @@ data: ${JSON.stringify({ ok: true })}
         const reasoning = String(body.reasoning || chat.reasoning || config.reasoning || "off");
         const mode = body.mode === "plan" ? "plan" : config.mode === "plan" ? "plan" : "build";
         if (body.goal !== void 0) activeGoal = String(body.goal || "").trim();
+        const effectiveAutoUnlock = Boolean(body.autoUnlock || config.autoUnlockModels);
+        const passCost = Number(model?.passCost ?? 0);
+        const activePass = model?.activePass && Number(model.activePass.unlockedUntil) > Date.now() ? model.activePass : me?.creds?.passesByModel?.[model.id]?.unlockedUntil > Date.now() ? me.creds.passesByModel[model.id] : null;
+        if (passCost > 0 && !activePass && !effectiveAutoUnlock) {
+          const balance = Math.max(0, Math.trunc(Number(me?.creds?.balance ?? me?.user?.credsBalance ?? 0)));
+          const canAfford = balance >= passCost;
+          return sendJson(res, 402, {
+            code: canAfford ? "pass_required" : "insufficient_creds",
+            error: canAfford ? `Unlock ${model.name || model.id} for 1 hour (${passCost} ${passCost === 1 ? "Cred" : "Creds"}) to continue.` : `You need ${passCost} ${passCost === 1 ? "Cred" : "Creds"} to unlock ${model.name || model.id} for 1 hour (you have ${balance}).`,
+            details: {
+              modelId: model.id,
+              modelName: model.name || model.id,
+              cost: passCost,
+              balance,
+              required: passCost,
+              canAfford,
+              shortfall: Math.max(0, passCost - balance),
+              durationSeconds: 3600
+            }
+          });
+        }
         const existingMsgs = store.listMessages(chat.id);
         if (!existingMsgs.length && chat.title === "New chat" && text) {
           store.renameChat(chat.id, text.replace(/\s+/g, " ").slice(0, 60));
@@ -8603,7 +8817,8 @@ data: ${JSON.stringify({ ok: true })}
                   broadcast("error", {
                     chatId: freshChat.id,
                     code: event.error?.code || event.code || "agent_error",
-                    message: event.error?.message || event.message || "Gatita could not answer."
+                    message: event.error?.message || event.message || "Gatita could not answer.",
+                    details: event.error?.details || null
                   });
                   return;
                 }
@@ -8641,12 +8856,17 @@ data: ${JSON.stringify({ ok: true })}
               broadcast("computer_activity", { type: "active", active: false });
             } catch {
             }
-            client.me({ timeoutMs: 8e3 }).then((fresh) => {
+            Promise.all([
+              client.me({ timeoutMs: 8e3 }),
+              client.models({ timeoutMs: 8e3 }).catch(() => null)
+            ]).then(([fresh, freshModels]) => {
               if (closed) return;
               me = fresh;
+              if (Array.isArray(freshModels?.data)) models = freshModels.data;
               broadcast("run_end", {
                 chatId: freshChat.id,
                 me: fresh,
+                models,
                 chats: store.listChats({ limit: 100 }),
                 todos: store.listTodos(freshChat.id),
                 pendingPlan
@@ -8720,6 +8940,8 @@ data: ${JSON.stringify({ ok: true })}
     sseClients.clear();
     try {
       server.close();
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
     } catch {
     }
     try {

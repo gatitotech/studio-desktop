@@ -1,0 +1,17 @@
+[[permission]]
+identifier = "allow-desktop-commands"
+description = "Allows the local Gatita Studio desktop UI and overlay to invoke window and computer-overlay commands."
+commands.allow = [
+  "get_window_platform",
+  "drag_window",
+  "minimize_window",
+  "toggle_maximize_window",
+  "toggle_fullscreen_window",
+  "get_window_state",
+  "close_window",
+  "computer_overlay_start",
+  "computer_overlay_stop",
+  "computer_overlay_event",
+  "computer_overlay_suppress_esc",
+  "computer_overlay_state",
+]

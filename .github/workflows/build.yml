@@ -63,6 +63,8 @@ jobs:
         run: npx --yes @tauri-apps/cli@2 icon ui/logo.png
 
       - name: Build Gatita Studio Desktop (${{ matrix.label }})
+        env:
+          NO_STRIP: "true"
         run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       - name: Upload build artifacts (${{ matrix.label }})

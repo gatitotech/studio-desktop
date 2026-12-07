@@ -114,9 +114,13 @@
             <span class="pill-ico">⌂</span>
             <span id="cwdLabel">workspace</span>
           </button>
-          <button class="pill pill-ghost hidden" id="usageBtn" title="Usage &amp; limits">
-            <span class="pill-ico">◔</span>
-            <span id="usageLabel">—</span>
+          <button class="pill pill-claim hidden" id="dailyClaimBtn" title="Claim your daily Creds">
+            <span class="pill-ico">+</span>
+            <span id="dailyClaimLabel">Daily Creds</span>
+          </button>
+          <button class="pill pill-ghost hidden" id="usageBtn" title="Creds &amp; active passes">
+            <span class="pill-ico">◈</span>
+            <span id="usageLabel">0 Creds</span>
           </button>
           <button class="pill pill-plan" id="planBtn" title="View Gatita plans">
             <span id="planLabel">FREE</span>
@@ -179,7 +183,8 @@
               ></textarea>
               <div class="composer-inline-right">
                 <button class="chip-btn" id="modelBtn" title="Switch Gatita model (Ctrl+M)">
-                  <span id="modelLabel">Gatita Fast</span>
+                  <span id="modelLabel">Gatita Light</span>
+                  <span class="pass-countdown hidden" id="modelPassPill"></span>
                   <span class="chip-caret">▾</span>
                 </button>
                 <button class="send-btn" id="sendBtn" title="Send (Enter)" aria-label="Send">

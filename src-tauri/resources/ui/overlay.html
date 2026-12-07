@@ -55,10 +55,10 @@
       }
     }
 
-    /* Minimal top-center pill */
+    /* Minimal top-center pill (placed below macOS menu bar / notch) */
     .hud-pill {
       position: fixed;
-      top: 12px;
+      top: 44px;
       left: 50%;
       transform: translate(-50%, -10px);
       display: inline-flex;
@@ -335,14 +335,16 @@
         }
       }
 
-      function showBadge(text) {
+      function showBadge(text, durationMs = 1150) {
         clearTimeout(badgeTimer);
         badgeEl.textContent = text;
-        const bx = Math.min(window.innerWidth - 160, Math.max(12, cur.toX + 24));
-        const by = Math.min(window.innerHeight - 40, Math.max(12, cur.toY - 12));
+        const baseX = (cur.toX > 8 && cur.toX < window.innerWidth - 8) ? cur.toX : window.innerWidth * 0.5;
+        const baseY = (cur.toY > 8 && cur.toY < window.innerHeight - 8) ? cur.toY : window.innerHeight * 0.5;
+        const bx = Math.min(window.innerWidth - 180, Math.max(16, baseX + 24));
+        const by = Math.min(window.innerHeight - 44, Math.max(56, baseY - 12));
         badgeEl.style.transform = `translate3d(${bx.toFixed(0)}px, ${by.toFixed(0)}px, 0)`;
         badgeEl.classList.add('show');
-        badgeTimer = setTimeout(() => badgeEl.classList.remove('show'), 950);
+        badgeTimer = setTimeout(() => badgeEl.classList.remove('show'), durationMs);
       }
 
       function spawnRipple(x, y, button = 'left', count = 1) {
@@ -412,11 +414,17 @@
           case 'status':
             setHud(ev.label || 'Gatita active');
             break;
-          case 'app':
+          case 'app': {
             activeAppName = String(ev.app || '').trim();
             cursorTag.textContent = activeAppName ? `gatita · ${activeAppName}` : 'gatita';
-            setHud(ev.action === 'open' ? 'Opening…' : 'Focused');
+            const appLabel = ev.action === 'open'
+              ? 'Opening…'
+              : (ev.action === 'background'
+                ? 'Background'
+                : (ev.action === 'capture' ? 'Viewing window' : 'Focused'));
+            setHud(appLabel);
             break;
+          }
           case 'move': {
             const pt = normToViewport(ev.nx, ev.ny, ev.x, ev.y);
             glideTo(pt.x, pt.y, ev.durationMs || 180);
@@ -456,23 +464,40 @@
             showBadge(ev.horizontal ? (ev.clicks > 0 ? 'scroll →' : '← scroll') : (ev.clicks > 0 ? 'scroll ↑' : 'scroll ↓'));
             break;
           case 'key':
-            setHud(`Key ${ev.keys || ''}`);
-            showBadge(String(ev.keys || '').toUpperCase());
+            if (!document.body.classList.contains('active')) handleState({ active: true });
+            setHud(`Key ${String(ev.keys || '').toUpperCase()}`);
+            showBadge(`⌨ ${String(ev.keys || '').toUpperCase()}`, 1400);
             break;
-          case 'type':
-            setHud('Typing…');
-            showBadge(`typing (${ev.characters || 0})`);
+          case 'type': {
+            if (!document.body.classList.contains('active')) handleState({ active: true });
+            const preview = String(ev.preview || '').trim();
+            setHud(preview ? `Typing "${preview.slice(0, 18)}${preview.length > 18 ? '…' : ''}"` : 'Typing…');
+            showBadge(preview ? `⌨ "${preview.slice(0, 18)}${preview.length > 18 ? '…' : ''}"` : `⌨ typing (${ev.characters || 0})`, 1400);
             break;
+          }
         }
       }
 
       function handleState(payload) {
         const active = Boolean(payload?.active);
+        const wasActive = document.body.classList.contains('active');
         document.body.classList.toggle('active', active);
         if (active) {
-          activeAppName = '';
-          cursorTag.textContent = 'gatita';
-          setHud('Gatita active');
+          if (!wasActive) {
+            activeAppName = '';
+            cursorTag.textContent = 'gatita';
+            setHud('Gatita active');
+            const cx = window.innerWidth * 0.5;
+            const cy = window.innerHeight * 0.5;
+            if (cx > 0 && cy > 0 && (!cur.shown || (cur.x <= 8 && cur.y <= 8))) {
+              cur.x = cx;
+              cur.y = cy;
+              cur.fromX = cx;
+              cur.fromY = cy;
+              cur.toX = cx;
+              cur.toY = cy;
+            }
+          }
           cur.shown = true;
           cursorEl.classList.add('visible');
           applyCursorTransform(cur.x, cur.y);

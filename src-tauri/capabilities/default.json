@@ -12,6 +12,7 @@
     ]
   },
   "permissions": [
+    "allow-desktop-commands",
     "core:default",
     "core:event:default",
     "core:window:default",
